@@ -536,8 +536,7 @@ function showRoom(roomId, user) {
             h('div', { class: 'grow' },
               h('div', {}, h('strong', {}, g.name)),
               gameDetails(g),
-              h('div', { class: 'muted small' }, `added by ${g.added_by_name}`),
-              editingId === g.id && gameEditor(g)),
+              h('div', { class: 'muted small' }, `added by ${g.added_by_name}`)),
             (g.added_by === me.id || isHost) && h('button', {
               class: 'icon',
               title: 'Edit',
@@ -558,7 +557,8 @@ function showRoom(roomId, user) {
                   refresh();
                 });
               },
-            }, '✕'))))
+            }, '✕'),
+            editingId === g.id && gameEditor(g))))
       : h('p', { class: 'muted' }, 'No games yet. Add the first one!'));
 
     // members
@@ -630,6 +630,7 @@ function showRoom(roomId, user) {
       fill(voteBox, 
         h('div', { class: 'panel stack' },
           h('div', { class: 'between' }, h('h2', { style: 'margin:0' }, 'Live vote'), poll && h('span', { class: 'pill done' }, 'Finished')),
+          poll?.autoClosed && h('p', { class: 'muted small', style: 'margin:0' }, '✓ Everyone online voted, so the vote ended by itself.'),
           poll ? resultsView(poll, true) : h('p', { class: 'muted' },
             'Start a vote when it is time to pick the next game. Everyone ranks the games they want to play and the winner is found by instant runoff.'),
           state.games.length < 2 && h('p', { class: 'muted small' }, 'Add at least two games first.'),
@@ -693,11 +694,28 @@ function showRoom(roomId, user) {
           h('span', { class: 'pill live' }, 'Live')),
         h('p', { class: 'muted small', style: 'margin:0' },
           `Started by ${nameOf(poll.startedBy)} · ${poll.voterIds.length} of ${state.members.length} voted`),
+        (() => {
+          const online = new Set(state.online);
+          const voted = new Set(poll.voterIds);
+          const waiting = state.members.filter((m) => online.has(m.id) && !voted.has(m.id));
+          return h('p', { class: 'muted small', style: 'margin:0' },
+            waiting.length
+              ? `Waiting for ${waiting.map((m) => m.username).join(', ')}. The results show up by themselves once everyone online has voted.`
+              : 'The results show up by themselves once everyone online has voted.');
+        })(),
+        (() => {
+          const inVote = new Set(poll.options.map((o) => o.id));
+          const added = state.games.filter((g) => !inVote.has(g.id)).length;
+          if (!added) return null;
+          return h('p', { class: 'muted small', style: 'margin:0' },
+            `${added} ${added === 1 ? 'game was' : 'games were'} added after this vote started and ${added === 1 ? 'is' : 'are'} not in it.`,
+            canManage ? ' Restart the vote to include them.' : '');
+        })(),
         ballot),
       h('div', { class: 'panel stack' },
         h('h2', { style: 'margin:0' }, 'Results so far'),
         resultsView(poll, false),
-        canManage && h('div', { class: 'row' },
+        canManage && h('div', { class: 'row', style: 'flex-wrap:wrap' },
           h('button', {
             class: 'grow',
             onclick: () => {
@@ -708,6 +726,17 @@ function showRoom(roomId, user) {
               });
             },
           }, 'End vote'),
+          h('button', {
+            class: 'ghost',
+            onclick: () => {
+              if (!confirm('Start the vote over? All ballots are discarded and everyone votes again, with the current game list.')) return;
+              attempt(async () => {
+                await api('POST', `/api/rooms/${roomId}/polls`, { restart: true });
+                toast('New vote started');
+                refresh();
+              });
+            },
+          }, '↻ Restart'),
           h('button', {
             class: 'danger',
             onclick: () => {

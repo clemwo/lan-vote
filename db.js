@@ -80,6 +80,8 @@ const MIGRATIONS = [
   'ALTER TABLE games ADD COLUMN online INTEGER',
   // Guests sign in with a name only; their pass_hash is ''.
   'ALTER TABLE users ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0',
+  // 1 when a vote ended by itself because everyone online had voted.
+  'ALTER TABLE polls ADD COLUMN auto_closed INTEGER NOT NULL DEFAULT 0',
 ];
 
 export async function openDb() {

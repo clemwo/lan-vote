@@ -62,12 +62,14 @@ async function startSession(req, res, userId) {
   setSessionCookie(req, res, token, SESSION_DAYS * 86400);
 }
 
-// Very small brute-force guard for logins: per IP and per username.
+// Small rate limits, counted per key for 10 minutes. Limits per IP are generous
+// because everyone at a LAN party usually shares one public IP address.
+const LIMITS = { u: 10, ip: 50, guest: 100 }; // by key prefix
 const attempts = new Map();
 function tooManyAttempts(key) {
   const a = attempts.get(key);
   if (!a || a.reset < now()) return false;
-  return a.count >= 10;
+  return a.count >= (LIMITS[key.split(':')[0]] ?? 10);
 }
 function noteFailure(key) {
   const a = attempts.get(key);
@@ -174,9 +176,38 @@ function disconnectUser(roomId, userId) {
     set.delete(l);
   }
 }
-function onlineUserIds(roomId) {
+// Someone whose connection just dropped (phone screen off, network hiccup)
+// still counts as online for a short while, so a vote does not end early.
+const ONLINE_GRACE = Number(process.env.ONLINE_GRACE_MS) || 45_000;
+const recentlyLeft = new Map(); // roomId -> Map<userId, time the last stream closed>
+
+function connectedUserIds(roomId) {
   return [...new Set([...(listeners.get(roomId) || [])].map((l) => l.userId))];
 }
+function onlineUserIds(roomId) {
+  const ids = new Set(connectedUserIds(roomId));
+  for (const [userId, at] of recentlyLeft.get(roomId) || []) {
+    if (at > now() - ONLINE_GRACE) ids.add(userId);
+  }
+  return [...ids];
+}
+
+// Ends the open vote when every member who is online has handed in a ballot.
+async function maybeAutoClose(roomId) {
+  const poll = await db.get("SELECT id FROM polls WHERE room_id = ? AND status = 'open'", [roomId]);
+  if (!poll) return;
+  const members = new Set((await db.all('SELECT user_id FROM memberships WHERE room_id = ?', [roomId])).map((r) => r.user_id));
+  const online = onlineUserIds(roomId).filter((id) => members.has(id));
+  if (online.length === 0) return;
+  const voters = new Set((await db.all('SELECT user_id FROM ballots WHERE poll_id = ?', [poll.id])).map((r) => r.user_id));
+  if (!online.every((id) => voters.has(id))) return;
+  const closed = await db.all(
+    "UPDATE polls SET status = 'closed', closed_at = ?, auto_closed = 1 WHERE id = ? AND status = 'open' RETURNING id",
+    [now(), poll.id],
+  );
+  if (closed.length) broadcast(roomId);
+}
+const autoCloseSoon = (roomId) => maybeAutoClose(roomId).catch((e) => console.error('auto-close failed', e));
 
 setInterval(() => {
   for (const set of listeners.values()) for (const l of set) l.res.write(`: ping\n\n`);
@@ -207,7 +238,7 @@ app.post('/api/guest', route(async (req, res) => {
   } catch {
     fail(409, 'That name is taken, pick another one');
   }
-  noteFailure(key); // counts guest creations: at most 10 per 10 minutes per IP
+  noteFailure(key); // counts guest creations per IP (see LIMITS)
   await startSession(req, res, user.id);
   res.json({ user: { ...user, guest: true } });
 }));
@@ -323,6 +354,11 @@ app.post('/api/rooms/:roomId/leave', auth, route(async (req, res) => {
   const room = await requireMember(req);
   if (room.owner_id === req.user.id) fail(400, 'The host cannot leave their own party');
   await db.run('DELETE FROM memberships WHERE room_id = ? AND user_id = ?', [room.id, req.user.id]);
+  await db.run(
+    `DELETE FROM ballots WHERE user_id = ? AND poll_id IN (SELECT id FROM polls WHERE room_id = ? AND status = 'open')`,
+    [req.user.id, room.id],
+  );
+  await maybeAutoClose(room.id);
   broadcast(room.id);
   res.json({ ok: true });
 }));
@@ -347,6 +383,8 @@ app.post('/api/rooms/:roomId/members/:userId/kick', auth, route(async (req, res)
     );
   });
   disconnectUser(room.id, userId);
+  recentlyLeft.get(room.id)?.delete(userId);
+  await maybeAutoClose(room.id);
   broadcast(room.id);
   res.json({ ok: true });
 }));
@@ -371,6 +409,7 @@ async function pollState(poll, userId) {
     startedBy: poll.started_by,
     createdAt: poll.created_at,
     closedAt: poll.closed_at,
+    autoClosed: !!poll.auto_closed,
     options,
     voterIds: ballotRows.map((b) => b.user_id),
     myBallot: mine ? JSON.parse(mine.ranking) : null,
@@ -431,10 +470,22 @@ app.get('/api/rooms/:roomId/events', auth, route(async (req, res) => {
   const set = listeners.get(room.id);
   const wasOnline = onlineUserIds(room.id).includes(req.user.id);
   set.add(entry);
+  recentlyLeft.get(room.id)?.delete(req.user.id);
   if (!wasOnline) broadcast(room.id);
   req.on('close', () => {
     set.delete(entry);
-    if (!onlineUserIds(room.id).includes(req.user.id)) broadcast(room.id);
+    if (connectedUserIds(room.id).includes(req.user.id)) return;
+    if (!recentlyLeft.has(room.id)) recentlyLeft.set(room.id, new Map());
+    recentlyLeft.get(room.id).set(req.user.id, now());
+    // After the grace period: if they did not come back, they are offline now,
+    // which may mean everyone still online has voted.
+    setTimeout(() => {
+      const at = recentlyLeft.get(room.id)?.get(req.user.id);
+      if (at === undefined || at > now() - ONLINE_GRACE) return; // came back, or left again later
+      recentlyLeft.get(room.id).delete(req.user.id);
+      broadcast(room.id);
+      autoCloseSoon(room.id);
+    }, ONLINE_GRACE + 500).unref();
   });
 }));
 
@@ -586,8 +637,15 @@ app.delete('/api/rooms/:roomId/games/:gameId', auth, route(async (req, res) => {
 app.post('/api/rooms/:roomId/polls', auth, route(async (req, res) => {
   const room = await requireMember(req);
   await db.tx(async (t) => {
-    const open = await t.get("SELECT id FROM polls WHERE room_id = ? AND status = 'open'", [room.id]);
-    if (open) fail(409, 'A vote is already running');
+    const open = await t.get("SELECT id, started_by FROM polls WHERE room_id = ? AND status = 'open'", [room.id]);
+    if (open) {
+      // { restart: true } throws away the running vote and its ballots and starts fresh.
+      if (req.body.restart !== true) fail(409, 'A vote is already running');
+      if (open.started_by !== req.user.id && room.owner_id !== req.user.id) {
+        fail(403, 'Only the person who started the vote or the host can restart it');
+      }
+      await t.run('DELETE FROM polls WHERE id = ?', [open.id]);
+    }
     const games = await t.all('SELECT id, name FROM games WHERE room_id = ?', [room.id]);
     if (games.length < 2) fail(400, 'Add at least two games before starting a vote');
     const poll = await t.get(
@@ -625,6 +683,7 @@ app.post('/api/rooms/:roomId/polls/current/ballot', auth, route(async (req, res)
       [poll.id, req.user.id, JSON.stringify(clean), now()],
     );
   }
+  await maybeAutoClose(room.id);
   broadcast(room.id);
   res.json({ ok: true });
 }));
