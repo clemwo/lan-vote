@@ -150,6 +150,7 @@ summary { cursor: pointer; color: var(--accent-2); font-weight: 600; }
   transition: transform 0.25s ease; z-index: 10;
 }
 #toast.show { transform: translateX(-50%) translateY(0); }
+#toast:not(.show) { visibility: hidden; transition: transform 0.25s ease, visibility 0s 0.25s; }
 #toast.bad { border-color: var(--bad); }
 
 .hero { text-align: center; margin: 32px 0 8px; }
@@ -378,3 +379,8 @@ button.link.small { font-size: 13px; padding: 0; }
 .steam-user { flex: none; }
 .steam-name { display: inline-flex; gap: 10px; align-items: baseline; flex-wrap: wrap; overflow-wrap: anywhere; min-width: 0; }
 .steam-name a { color: var(--accent-2); }
+.form-error { color: var(--bad); font-size: 14px; margin: 0; }
+.form-error:empty { display: none; }
+.callout { border: 1px solid rgba(255,200,87,0.45); background: rgba(255,200,87,0.08); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: 14px; }
+.callout button { align-self: flex-start; }
+.mono { font-variant-numeric: tabular-nums; letter-spacing: 0.04em; }

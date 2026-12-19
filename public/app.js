@@ -364,23 +364,17 @@ function showHome(me) {
     h('p', { class: 'muted' }, 'Logged in as ', h('strong', {}, me.user.username), me.user.guest ? ' (guest)' : ''),
     me.user.guest && guestUpgrade(),
     h('div', { class: 'panel' }, h('h2', {}, 'Your parties'), list),
-    h('div', { class: 'panel stack' }, h('h2', {}, '🎮 Your Steam name'),
-      steamForm(me.user.steam, { onSaved: (v) => { me.user.steam = v; } })),
+    h('div', { class: 'panel stack' }, h('h2', {}, '🎮 Your Steam account'),
+      me.user.steam && !me.user.steam.invalid && h('div', {}, steamView(me.user.steam)),
+      steamForm(me.user.steam, { onSaved: (v) => { me.user.steam = v; showHome(me); } })),
     h('div', { class: 'panel stack' }, h('h2', {}, 'Join a party'), join),
     h('div', { class: 'panel stack' }, h('h2', {}, 'Host a new party'), create),
   );
 }
 
-// ---------- Steam names ----------
-
-// A Steam profile link for what someone typed, when there is one: a
-// steamcommunity.com link or a 17-digit SteamID. Names and friend codes have no link.
-function steamUrl(v) {
-  const m = v.match(/^(?:https?:\/\/)?(?:www\.)?steamcommunity\.com\/(id|profiles)\/([^\s/?#]+)/i);
-  if (m) return `https://steamcommunity.com/${m[1].toLowerCase()}/${m[2]}`;
-  if (/^7656\d{13}$/.test(v)) return `https://steamcommunity.com/profiles/${v}`;
-  return null;
-}
+// ---------- Steam accounts ----------
+// The server only accepts a friend code or a profile link (see steamid.js)
+// and sends back { friendCode, url, addUrl }, or { invalid } for old free text.
 
 async function copyText(text) {
   try {
@@ -391,40 +385,56 @@ async function copyText(text) {
   }
 }
 
-function steamView(v) {
-  const url = steamUrl(v);
-  const label = v.match(/steamcommunity\.com\/(?:id|profiles)\/([^\s/?#]+)/i)?.[1] || v;
-  const shown = /^7656\d{13}$/.test(label) ? 'Steam profile' : label; // a bare SteamID says nothing to people
+// "steam://" links open the Steam app, which only exists on computers.
+const hasSteamApp = matchMedia('(pointer: fine)').matches;
+
+function steamView(d) {
+  if (d.invalid) return h('span', { class: 'steam-name muted' }, `"${d.invalid}" (not a friend code or link)`);
   return h('span', { class: 'steam-name' },
-    url ? h('a', { href: url, target: '_blank', rel: 'noopener' }, `${shown} ↗`) : h('span', {}, shown),
-    h('button', { type: 'button', class: 'link small', 'aria-label': `Copy ${shown}`, onclick: () => copyText(v) }, 'Copy'));
+    d.friendCode && h('span', {}, 'Code ', h('strong', { class: 'mono' }, d.friendCode)),
+    d.friendCode && h('button', { type: 'button', class: 'link small', 'aria-label': `Copy friend code ${d.friendCode}`, onclick: () => copyText(d.friendCode) }, 'Copy'),
+    d.url && h('a', { href: d.url, target: '_blank', rel: 'noopener' }, 'Profile ↗'),
+    hasSteamApp && d.addUrl && h('a', { href: d.addUrl, title: 'Opens "Add friend" in the Steam app' }, '➕ Add on Steam'));
 }
 
-// Form to set your Steam name. Everyone in your parties sees it.
+// Form to set your Steam friend code or profile link. Everyone in your parties sees it.
 function steamForm(current, { onSaved, onCancel } = {}) {
   const input = h('input', {
-    value: current || '',
-    placeholder: 'Steam name, friend code or profile link',
-    maxLength: 100,
+    value: current?.friendCode || current?.url || current?.invalid || '',
+    placeholder: 'Friend code, e.g. 12345678, or profile link',
+    maxLength: 200,
     autocomplete: 'off',
-    'aria-label': 'Your Steam name',
+    autocapitalize: 'off',
+    spellcheck: false,
+    'aria-label': 'Your Steam friend code or profile link',
   });
+  const error = h('p', { class: 'form-error', role: 'alert' });
+  const save = h('button', { class: 'grow' }, 'Save');
   return h('form', {
     class: 'stack',
-    onsubmit: (e) => {
+    onsubmit: async (e) => {
       e.preventDefault();
-      attempt(async () => {
+      error.textContent = '';
+      save.disabled = true;
+      try {
         const r = await api('POST', '/api/me/profile', { steam: input.value });
-        toast(r.steam ? 'Steam name saved' : 'Steam name removed');
+        toast(!r.steam ? 'Steam account removed' : r.steam.friendCode ? `Saved: friend code ${r.steam.friendCode}` : 'Saved: profile link');
         onSaved?.(r.steam);
-      });
+      } catch (err) {
+        error.textContent = err.message;
+        input.focus();
+      } finally {
+        save.disabled = false;
+      }
     },
   },
     input,
+    error,
     h('div', { class: 'muted small' },
-      'Everyone in your parties can see it, so they can add you on Steam. Your friend code is in Steam under Friends → Add a Friend.'),
+      'Best is your friend code: in Steam, open ', h('strong', {}, 'Friends → Add a Friend'),
+      ' and copy "Your Friend Code". Your profile link works too. A Steam name alone does not, because names are not unique. Everyone in your parties can see it.'),
     h('div', { class: 'row' },
-      h('button', { class: 'grow' }, 'Save'),
+      save,
       onCancel && h('button', { type: 'button', class: 'ghost', onclick: onCancel }, 'Cancel')));
 }
 
@@ -637,30 +647,33 @@ function showRoom(roomId, user) {
 
   const nameOf = (id) => state.members.find((m) => m.id === id)?.username || 'Someone';
 
-  // Everyone's Steam names, so people can add each other as friends.
+  // Everyone's Steam accounts, so people can add each other as friends.
   function steamList() {
-    const mine = state.members.find((m) => m.id === state.me.id);
+    const mine = state.members.find((m) => m.id === state.me.id)?.steam;
     const listed = state.members.filter((m) => m.steam);
+    const missing = !mine || mine.invalid;
+    const open = () => {
+      steamEditor = steamForm(mine, {
+        onSaved: () => { steamEditor = null; refresh(); },
+        onCancel: () => { steamEditor = null; render(); },
+      });
+      render();
+      steamEditor.querySelector('input').focus();
+    };
     return h('div', { class: 'stack', style: 'margin-top:14px; gap:8px' },
-      h('div', { class: 'muted small' }, '🎮 Steam names'),
+      h('div', { class: 'muted small' }, '🎮 Steam'),
       listed.length
         ? h('ul', { class: 'list steam-list' }, listed.map((m) => h('li', {},
             h('strong', { class: 'steam-user' }, m.username),
             h('span', { class: 'grow' }, steamView(m.steam)))))
-        : h('p', { class: 'muted small', style: 'margin:0' }, 'Nobody has added their Steam name yet.'),
-      steamEditor || h('button', {
-        type: 'button',
-        class: 'link small',
-        style: 'align-self:flex-start',
-        onclick: () => {
-          steamEditor = steamForm(mine?.steam, {
-            onSaved: () => { steamEditor = null; refresh(); },
-            onCancel: () => { steamEditor = null; render(); },
-          });
-          render();
-          steamEditor.querySelector('input').focus();
-        },
-      }, mine?.steam ? '✎ Change your Steam name' : '+ Add your Steam name'));
+        : h('p', { class: 'muted small', style: 'margin:0' }, 'Nobody has added their Steam account yet.'),
+      steamEditor || (missing
+        ? h('div', { class: 'callout' },
+            h('div', {}, mine?.invalid
+              ? 'Your Steam entry is not a friend code or link, so nobody can find you with it. Please update it.'
+              : 'Add your Steam friend code, so the others can add you as a friend in seconds.'),
+            h('button', { type: 'button', onclick: open }, mine ? 'Update my Steam account' : 'Add my friend code'))
+        : h('button', { type: 'button', class: 'link small', style: 'align-self:flex-start', onclick: open }, '✎ Change your Steam account')));
   }
 
   function gameRater(g) {

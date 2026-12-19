@@ -7,6 +7,7 @@ import { openDb } from './db.js';
 import { instantRunoff } from './irv.js';
 import { searchSteam, fetchGameInfo } from './steam.js';
 import { searchGog, fetchGogInfo, fetchDeals, normalizeTitle } from './stores.js';
+import { parseSteamInput, storedValue, describeSteam, resolveVanity, SteamInputError } from './steamid.js';
 
 const scrypt = promisify(crypto.scrypt);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -310,15 +311,30 @@ app.post('/api/logout', route(async (req, res) => {
 
 // Profile: the Steam name (or friend code or profile link) everyone in your
 // parties can see, so people can add each other as friends.
+// Only a friend code or a profile link is accepted, so others can add you
+// straight away; see steamid.js.
 app.post('/api/me/profile', auth, route(async (req, res) => {
   const steam = req.body.steam;
   if (steam != null && typeof steam !== 'string') fail(400, 'steam must be text');
-  const clean = (steam || '').trim().replace(/\s+/g, ' ');
-  if (clean.length > 100) fail(400, 'Steam name is too long (100 characters at most)');
-  await db.run('UPDATE users SET steam = ? WHERE id = ?', [clean || null, req.user.id]);
+  if (steam && steam.length > 200) fail(400, 'That is too long for a friend code or profile link');
+  let parsed;
+  try {
+    parsed = parseSteamInput(steam);
+  } catch (e) {
+    if (e instanceof SteamInputError) fail(400, e.message);
+    throw e;
+  }
+  if (parsed?.vanity) {
+    const id64 = await resolveVanity(parsed.vanity);
+    if (id64 === null) fail(400, 'There is no Steam profile at that link. Check it, or enter your friend code instead.');
+    if (id64) parsed = { id64 };
+    // If Steam could not be asked, keep the link: it still opens the profile.
+  }
+  const stored = parsed ? storedValue(parsed) : null;
+  await db.run('UPDATE users SET steam = ? WHERE id = ?', [stored, req.user.id]);
   const rooms = await db.all('SELECT room_id FROM memberships WHERE user_id = ?', [req.user.id]);
   for (const r of rooms) broadcast(r.room_id);
-  res.json({ ok: true, steam: clean || null });
+  res.json({ ok: true, steam: describeSteam(stored) });
 }));
 
 app.get('/api/me', route(async (req, res) => {
@@ -331,7 +347,7 @@ app.get('/api/me', route(async (req, res) => {
      WHERE m.user_id = ? ORDER BY m.joined_at DESC`,
     [user.id],
   );
-  res.json({ user: { id: user.id, username: user.username, guest: user.guest, steam: user.steam }, rooms: rooms.map((r) => ({ ...r, members: Number(r.members) })) });
+  res.json({ user: { id: user.id, username: user.username, guest: user.guest, steam: describeSteam(user.steam) }, rooms: rooms.map((r) => ({ ...r, members: Number(r.members) })) });
 }));
 
 // ---------- rooms ----------
@@ -454,7 +470,7 @@ app.get('/api/rooms/:roomId', auth, route(async (req, res) => {
   for (const m of members) {
     m.guest = !!m.is_guest;
     delete m.is_guest;
-    m.steam = m.steam || null;
+    m.steam = describeSteam(m.steam);
   }
   const banned = room.owner_id === req.user.id
     ? await db.all(
