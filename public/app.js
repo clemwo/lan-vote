@@ -624,7 +624,9 @@ function showRoom(roomId, user) {
         await api('POST', `/api/rooms/${roomId}/polls`, {});
         refresh();
       }),
-    }, poll ? '🗳️ Start a new vote' : '🗳️ Start live vote');
+    }, state.games.length < 2
+      ? `Add ${state.games.length ? 'one more game' : 'two games'} to start a vote`
+      : poll ? '🗳️ Start a new vote' : '🗳️ Start live vote');
 
     if (!poll || poll.status !== 'open') {
       fill(voteBox, 
@@ -633,7 +635,6 @@ function showRoom(roomId, user) {
           poll?.autoClosed && h('p', { class: 'muted small', style: 'margin:0' }, '✓ Everyone online voted, so the vote ended by itself.'),
           poll ? resultsView(poll, true) : h('p', { class: 'muted' },
             'Start a vote when it is time to pick the next game. Everyone ranks the games they want to play and the winner is found by instant runoff.'),
-          state.games.length < 2 && h('p', { class: 'muted small' }, 'Add at least two games first.'),
           startBtn),
       );
       return;
