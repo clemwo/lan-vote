@@ -2,6 +2,8 @@
 // step, with bars, runoff rounds, a podium, a drum roll and confetti.
 // Sounds are made with the Web Audio API, so no audio files are needed.
 
+import { places } from './places.js';
+
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 // ---------- sound ----------
@@ -258,27 +260,6 @@ function reorder(container, rows) {
   }
 }
 
-// Places from first to last. Tied winners share first place. The others are
-// ordered by their votes in the final round, then by how long they lasted.
-export function places(result) {
-  const { rounds, winners } = result;
-  const last = rounds[rounds.length - 1];
-  const out = [];
-  if (winners.length) out.push({ ids: winners, votes: last.counts[winners[0]] ?? 0 });
-  Object.entries(last.counts)
-    .map(([id, n]) => ({ id: Number(id), n }))
-    .filter((r) => !winners.includes(r.id))
-    .sort((a, b) => b.n - a.n)
-    .forEach((r) => out.push({ ids: [r.id], votes: r.n }));
-  for (let i = rounds.length - 2; i >= 0; i--) {
-    rounds[i].eliminated
-      .map((id) => ({ id, n: rounds[i].counts[id] ?? 0 }))
-      .sort((a, b) => b.n - a.n)
-      .forEach((r) => out.push({ ids: [r.id], votes: r.n }));
-  }
-  return out;
-}
-
 const votes = (n) => `${n} ${n === 1 ? 'vote' : 'votes'}`;
 
 class Aborted extends Error {}
@@ -476,17 +457,22 @@ export function playReveal({ poll, games = [], mode = 'cinematic', startAt = Dat
   }
 
   async function podium(fast) {
-    const list = places(result);
-    const slots = [list[1], list[0], list[2]]; // 2nd, 1st, 3rd from left to right
-    const cols = slots.map((p, i) => {
-      if (!p) return null;
-      const rank = [2, 1, 3][i];
-      const img = image.get(p.ids[0]);
-      const card = el('div', 'p-card',
-        img ? Object.assign(el('img'), { src: img, alt: '' }) : el('div', 'p-ph', '🎮'),
-        el('div', 'p-name', p.ids.map((id) => name.get(id)).join(' / ')),
-        el('div', 'p-votes', votes(p.votes)));
-      return Object.assign(el('div', `p-col p${rank}`, card, el('div', 'p-step', String(rank))), { _rank: rank });
+    // Games that end level share a step. As in sports, a shared place skips
+    // the next one: two games in second place leave no third place.
+    const list = places(result).filter((g) => g.place <= 3);
+    const at = (place) => list.find((g) => g.place === place);
+    const cols = [at(2), at(1), at(3)].map((g) => { // 2nd, 1st, 3rd from left to right
+      if (!g) return null;
+      const shared = g.ids.length > 1;
+      const pics = g.ids.slice(0, 3).map((id) => {
+        const img = image.get(id);
+        return img ? Object.assign(el('img'), { src: img, alt: '' }) : el('div', 'p-ph', '🎮');
+      });
+      const card = el('div', 'p-card' + (shared ? ' shared' : ''),
+        el('div', 'p-imgs', pics),
+        g.ids.map((id) => el('div', 'p-name', name.get(id))),
+        el('div', 'p-votes', shared ? `${votes(g.votes)} each` : votes(g.votes)));
+      return Object.assign(el('div', `p-col p${g.place}`, card, el('div', 'p-step', String(g.place))), { _rank: g.place, _shared: shared });
     });
     const caption = el('div', 'r-head', fast ? 'And the winner is…' : 'The podium');
     const winnerLine = el('div', 'r-winner-slot');
@@ -505,13 +491,13 @@ export function playReveal({ poll, games = [], mode = 'cinematic', startAt = Dat
     } else {
       await sleep(700);
       if (col(3)) {
-        caption.textContent = 'Third place';
+        caption.textContent = col(3)._shared ? 'Sharing third place' : 'Third place';
         reveal(3);
         sfx.boom(0, 0.7);
         await sleep(1800);
       }
       if (col(2)) {
-        caption.textContent = 'Second place';
+        caption.textContent = col(2)._shared ? 'Sharing second place' : 'Second place';
         reveal(2);
         sfx.boom(0, 0.8);
         await sleep(2000);

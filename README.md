@@ -17,6 +17,7 @@ Pick what your LAN party plays next.
   - **⚡ Quick:** a short drum roll, the podium and confetti.
   - **📊 Instant:** the results appear straight away (the default).
   Each phone plays the show once; "Watch the show again" replays it.
+- The results list the final **standings**. The winner is first; every other game is ranked by the votes it had in the last round it took part in. Games with the same number of votes **share a place** (1, 2, 2, 4), also on the podium.
 - The winner is decided by **ranked choice (instant runoff)**. If no game has more than half of the first choices, the game with the fewest is eliminated and those ballots move to their next choice, until one game has a majority. You can expand the results to see every round.
 
 ## Deploy on Render (free)

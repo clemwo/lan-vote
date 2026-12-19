@@ -1,6 +1,7 @@
 // LAN Vote frontend: plain JS, no build step.
 
 import { playReveal } from './reveal.js';
+import { places } from './places.js';
 
 const app = document.getElementById('app');
 
@@ -975,8 +976,20 @@ function showRoom(roomId, user) {
       .map((o) => ({ id: o.id, n: firstRound.counts[o.id] ?? 0 }))
       .sort((a, b) => b.n - a.n || optName.get(a.id).localeCompare(optName.get(b.id)));
 
+    // Final standings; games that end level share a place.
+    const medal = { 1: '🥇', 2: '🥈', 3: '🥉' };
+    const standings = final && h('div', {},
+      h('div', { class: 'muted small' }, 'Standings'),
+      h('ol', { class: 'standings' }, places(result).map((g) =>
+        h('li', {},
+          h('span', { class: 'place' }, medal[g.place] || `${g.place}.`),
+          h('span', { class: 'names' }, g.ids.map((id) => optName.get(id)).join(', '),
+            g.ids.length > 1 && h('span', { class: 'shared-tag' }, `🤝 sharing place ${g.place}`)),
+          h('span', { class: 'votes muted small' }, `${g.votes} ${g.votes === 1 ? 'vote' : 'votes'}${g.ids.length > 1 ? ' each' : ''}`)))));
+
     return h('div', {},
       banner,
+      standings,
       h('div', { class: 'muted small' }, 'First-choice votes'),
       firstRows.map((r) => bar(optName.get(r.id), r.n, firstRound.active, { win: false })),
       result.rounds.length > 1
