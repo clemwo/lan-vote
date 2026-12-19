@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
 import { instantRunoff } from './irv.js';
+import { searchSteam, fetchGameInfo } from './steam.js';
 
 const scrypt = promisify(crypto.scrypt);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -72,6 +73,36 @@ function noteFailure(key) {
   const a = attempts.get(key);
   if (!a || a.reset < now()) attempts.set(key, { count: 1, reset: now() + 10 * 60_000 });
   else a.count++;
+}
+
+// Optional web link for a game. Only http(s) URLs, so nobody can store javascript: links.
+function cleanLink(value) {
+  if (value == null || value === '') return null;
+  if (typeof value !== 'string') fail(400, 'Invalid link');
+  const v = value.trim();
+  if (!v) return null;
+  if (v.length > 500) fail(400, 'Link is too long');
+  let url;
+  try {
+    url = new URL(/^[a-z]+:\/\//i.test(v) ? v : `https://${v}`);
+  } catch {
+    fail(400, 'That does not look like a link');
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') fail(400, 'Link must start with http:// or https://');
+  return url.href;
+}
+
+function cleanPlayers(value) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > 1000) fail(400, 'Players must be a number from 1 to 1000');
+  return n;
+}
+// true / false / null (unknown, use Steam data)
+function cleanFlag(value) {
+  if (value == null || value === '') return null;
+  if (typeof value !== 'boolean') fail(400, 'Expected true, false or null');
+  return value ? 1 : 0;
 }
 
 function cleanName(value, max, what) {
@@ -270,11 +301,17 @@ app.get('/api/rooms/:roomId', auth, route(async (req, res) => {
     [room.id],
   );
   const games = await db.all(
-    `SELECT g.id, g.name, g.added_by, u.username AS added_by_name
+    `SELECT g.id, g.name, g.added_by, g.steam_appid, g.link, g.players, g.lan, g.online, u.username AS added_by_name
      FROM games g JOIN users u ON u.id = g.added_by WHERE g.room_id = ? ORDER BY g.name_lower`,
     [room.id],
   );
   const poll = await db.get('SELECT * FROM polls WHERE room_id = ? ORDER BY id DESC LIMIT 1', [room.id]);
+  const info = await infoFor([...new Set(games.map((g) => g.steam_appid).filter(Boolean))], room.id);
+  for (const g of games) {
+    g.info = g.steam_appid ? info[g.steam_appid] ?? null : null;
+    g.lan = g.lan == null ? null : !!g.lan;
+    g.online = g.online == null ? null : !!g.online;
+  }
   res.json({
     me: { id: req.user.id, username: req.user.username },
     room: { id: room.id, name: room.name, code: room.code, ownerId: room.owner_id },
@@ -306,22 +343,132 @@ app.get('/api/rooms/:roomId/events', auth, route(async (req, res) => {
   });
 }));
 
+// ---------- Steam game info ----------
+
+const INFO_TTL = 6 * 3600_000; // prices change; refresh every 6 hours
+const INFO_RETRY = 10 * 60_000; // after a failed lookup, wait before trying again
+const refreshing = new Map(); // appid -> Promise
+
+// Fetches fresh info for appid, stores it, and tells the given rooms.
+function refreshInfo(appid, roomIds = []) {
+  if (refreshing.has(appid)) return refreshing.get(appid);
+  const p = (async () => {
+    try {
+      const info = await fetchGameInfo(appid);
+      await upsertInfo(appid, info ? JSON.stringify(info) : null, now());
+    } catch (e) {
+      console.warn(`Game info for ${appid} failed: ${e.message}`);
+      // Keep old data if we have it; remember the failure so we do not hammer Steam.
+      const old = await db.get('SELECT data FROM game_info WHERE appid = ?', [appid]);
+      await upsertInfo(appid, old?.data ?? null, now() - INFO_TTL + INFO_RETRY);
+    } finally {
+      refreshing.delete(appid);
+    }
+    roomIds.forEach(broadcast);
+  })();
+  refreshing.set(appid, p);
+  return p;
+}
+function upsertInfo(appid, data, fetchedAt) {
+  return db.run(
+    `INSERT INTO game_info (appid, data, fetched_at) VALUES (?, ?, ?)
+     ON CONFLICT (appid) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at`,
+    [appid, data, fetchedAt],
+  );
+}
+
+// Returns cached info for the given appids and refreshes stale entries in the background.
+async function infoFor(appids, roomId) {
+  const out = {};
+  if (!appids.length) return out;
+  const rows = await db.all(
+    `SELECT appid, data, fetched_at FROM game_info WHERE appid IN (${appids.map(() => '?').join(',')})`,
+    appids,
+  );
+  const byId = new Map(rows.map((r) => [r.appid, r]));
+  for (const id of appids) {
+    const row = byId.get(id);
+    if (row?.data) out[id] = JSON.parse(row.data);
+    if (!row || row.fetched_at < now() - INFO_TTL) refreshInfo(id, [roomId]);
+  }
+  return out;
+}
+
+const searchCache = new Map(); // term -> { at, items }
+app.get('/api/steam/search', auth, route(async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 60);
+  if (q.length < 2) return res.json({ items: [] });
+  const key = q.toLowerCase();
+  const hit = searchCache.get(key);
+  if (hit && hit.at > now() - 3600_000) return res.json({ items: hit.items });
+  try {
+    const items = await searchSteam(q);
+    searchCache.set(key, { at: now(), items });
+    if (searchCache.size > 500) searchCache.delete(searchCache.keys().next().value);
+    res.json({ items });
+  } catch (e) {
+    console.warn(`Steam search failed: ${e.message}`);
+    res.json({ items: [], error: 'Steam search is not reachable right now' });
+  }
+}));
+
 // ---------- games ----------
 
 app.post('/api/rooms/:roomId/games', auth, route(async (req, res) => {
   const room = await requireMember(req);
   const name = cleanName(req.body.name, 60, 'Game name');
+  const link = cleanLink(req.body.link);
+  const players = cleanPlayers(req.body.players);
+  const lan = cleanFlag(req.body.lan);
+  const online = cleanFlag(req.body.online);
+  let appid = null;
+  if (req.body.appid != null) {
+    appid = Number(req.body.appid);
+    if (!Number.isInteger(appid) || appid <= 0) fail(400, 'Invalid Steam app id');
+  }
   const count = await db.get('SELECT COUNT(*) AS n FROM games WHERE room_id = ?', [room.id]);
   if (Number(count.n) >= 200) fail(400, 'This party already has 200 games');
   const dup = await db.get('SELECT id FROM games WHERE room_id = ? AND name_lower = ?', [room.id, name.toLowerCase()]);
   if (dup) fail(409, `${name} is already on the list`);
+  if (appid) {
+    const dupApp = await db.get('SELECT name FROM games WHERE room_id = ? AND steam_appid = ?', [room.id, appid]);
+    if (dupApp) fail(409, `${dupApp.name} is already on the list`);
+  }
   try {
     await db.run(
-      'INSERT INTO games (room_id, name, name_lower, added_by, created_at) VALUES (?, ?, ?, ?, ?)',
-      [room.id, name, name.toLowerCase(), req.user.id, now()],
+      `INSERT INTO games (room_id, name, name_lower, added_by, created_at, steam_appid, link, players, lan, online)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [room.id, name, name.toLowerCase(), req.user.id, now(), appid, link, players, lan, online],
     );
   } catch {
     fail(409, `${name} is already on the list`);
+  }
+  // Fetch Steam data now so it shows up right away; give up waiting after a few seconds.
+  if (appid) {
+    const cached = await db.get('SELECT fetched_at FROM game_info WHERE appid = ?', [appid]);
+    if (!cached || cached.fetched_at < now() - INFO_TTL) {
+      await Promise.race([refreshInfo(appid, [room.id]), new Promise((r) => setTimeout(r, 6000))]);
+    }
+  }
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+app.patch('/api/rooms/:roomId/games/:gameId', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  const game = await db.get('SELECT * FROM games WHERE id = ? AND room_id = ?', [Number(req.params.gameId), room.id]);
+  if (!game) fail(404, 'Game not found');
+  if (game.added_by !== req.user.id && room.owner_id !== req.user.id) {
+    fail(403, 'Only the person who added it or the host can change it');
+  }
+  const changes = {};
+  if ('link' in req.body) changes.link = cleanLink(req.body.link);
+  if ('players' in req.body) changes.players = cleanPlayers(req.body.players);
+  if ('lan' in req.body) changes.lan = cleanFlag(req.body.lan);
+  if ('online' in req.body) changes.online = cleanFlag(req.body.online);
+  const keys = Object.keys(changes); // fixed column names from the lines above, never user input
+  if (keys.length) {
+    await db.run(`UPDATE games SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, [...keys.map((k) => changes[k]), game.id]);
   }
   broadcast(room.id);
   res.json({ ok: true });

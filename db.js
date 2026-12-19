@@ -57,7 +57,22 @@ CREATE TABLE IF NOT EXISTS ballots (
   updated_at BIGINT NOT NULL,
   PRIMARY KEY (poll_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS game_info (
+  appid INTEGER PRIMARY KEY,
+  data TEXT,
+  fetched_at BIGINT NOT NULL
+);
 `;
+
+// Columns added after the first release. Each runs once; "already exists" errors are ignored.
+const MIGRATIONS = [
+  'ALTER TABLE games ADD COLUMN steam_appid INTEGER',
+  'ALTER TABLE games ADD COLUMN link TEXT',
+  // Manual details; NULL means "use Steam data / unknown".
+  'ALTER TABLE games ADD COLUMN players INTEGER',
+  'ALTER TABLE games ADD COLUMN lan INTEGER',
+  'ALTER TABLE games ADD COLUMN online INTEGER',
+];
 
 export async function openDb() {
   if (process.env.DATABASE_URL) return openPostgres(process.env.DATABASE_URL);
@@ -69,6 +84,13 @@ async function openSqlite(file) {
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA.replaceAll('{{ID}}', 'INTEGER PRIMARY KEY AUTOINCREMENT'));
+  for (const m of MIGRATIONS) {
+    try {
+      db.exec(m);
+    } catch (e) {
+      if (!/duplicate column/i.test(e.message)) throw e;
+    }
+  }
   const cache = new Map();
   const stmt = (sql) => {
     if (!cache.has(sql)) cache.set(sql, db.prepare(sql));
@@ -119,6 +141,7 @@ async function openPostgres(url) {
     return sql.replace(/\?/g, () => `$${++i}`);
   };
   await pool.query(SCHEMA.replaceAll('{{ID}}', 'SERIAL PRIMARY KEY'));
+  for (const m of MIGRATIONS) await pool.query(m.replace('ADD COLUMN', 'ADD COLUMN IF NOT EXISTS'));
   const wrap = (client) => {
     const api = {
       kind: 'postgres',

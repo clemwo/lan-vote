@@ -14,7 +14,7 @@ function h(tag, props = {}, ...children) {
     else if (k in el && typeof v !== 'string') el[k] = v;
     else el.setAttribute(k, v === true ? '' : v);
   }
-  for (const c of children.flat()) {
+  for (const c of children.flat(Infinity)) {
     if (c == null || c === false) continue;
     el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
@@ -22,7 +22,7 @@ function h(tag, props = {}, ...children) {
 }
 
 function fill(el, ...kids) {
-  el.replaceChildren(...kids.flat().filter((k) => k != null && k !== false));
+  el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
 }
 
 async function api(method, url, body) {
@@ -56,6 +56,116 @@ async function attempt(fn) {
   } catch (e) {
     if (e.status === 401) return showAuth();
     toast(e.message, true);
+  }
+}
+
+// ---------- game details (Steam / PCGamingWiki) ----------
+
+const safeUrl = (u) => (typeof u === 'string' && /^https?:\/\//i.test(u) ? u : null);
+
+function priceView(info) {
+  if (!info) return null;
+  if (info.free) return h('span', { class: 'price free' }, 'Free');
+  if (!info.price) return null;
+  return h('span', { class: 'price' },
+    info.price.initial && h('s', { class: 'muted' }, info.price.initial), ' ',
+    h('strong', {}, info.price.final),
+    info.price.discount > 0 && h('span', { class: 'discount' }, `-${info.price.discount}%`));
+}
+
+// A mode is false (not supported), null (unknown) or { players: number|null }.
+function modeBadge(label, mode) {
+  if (!mode) return null;
+  return h('span', { class: 'tag' }, label, mode.players ? h('span', { class: 'players' }, ` 👥 ${mode.players}`) : null);
+}
+
+// Manual values (set in the app) win over Steam / PCGamingWiki data.
+function effectiveModes(g) {
+  const info = g.info;
+  const pick = (manual, fromInfo) => {
+    if (manual === false) return false;
+    if (manual === true) return { players: fromInfo?.players ?? null };
+    return fromInfo || false;
+  };
+  return {
+    lan: pick(g.lan, info?.lan),
+    online: pick(g.online, info?.online),
+    local: info?.local || false,
+  };
+}
+
+function gameDetails(g, { compact = false } = {}) {
+  const info = g.info;
+  const modes = effectiveModes(g);
+  // With a manual max player count, show it once instead of per mode.
+  const perMode = g.players ? (m) => (m ? { players: null } : m) : (m) => m;
+  const tags = [
+    modeBadge('LAN', perMode(modes.lan)),
+    modeBadge('Online', perMode(modes.online)),
+    modeBadge('Same PC', perMode(modes.local)),
+    g.players && h('span', { class: 'tag' }, h('span', { class: 'players' }, `👥 up to ${g.players}`)),
+    info?.coop && h('span', { class: 'tag' }, 'Co-op'),
+    info?.singleplayerOnly && !g.lan && !g.online && h('span', { class: 'tag dim' }, 'Singleplayer only'),
+  ].filter(Boolean);
+  const links = compact ? [] : [
+    g.steam_appid && h('a', { href: safeUrl(info?.url) || `https://store.steampowered.com/app/${g.steam_appid}/`, target: '_blank', rel: 'noopener noreferrer' }, 'Steam ↗'),
+    safeUrl(info?.wiki) && h('a', { href: info.wiki, target: '_blank', rel: 'noopener noreferrer' }, 'PCGamingWiki ↗'),
+    safeUrl(g.link) && h('a', { href: g.link, target: '_blank', rel: 'noopener noreferrer' }, `🔗 ${linkLabel(g.link)}`),
+  ].filter(Boolean);
+  const price = priceView(info);
+  if (!price && !tags.length && !links.length) {
+    return g.steam_appid && !info && !compact ? h('div', { class: 'muted small' }, 'Loading Steam info…') : null;
+  }
+  return h('div', { class: 'details' },
+    (price || tags.length > 0) && h('div', { class: 'tags' }, price, tags),
+    links.length > 0 && h('div', { class: 'links small' }, links));
+}
+
+// Fields for link, max players, LAN and online. Used when adding and when editing a game.
+function detailFields(g = {}) {
+  const flagSelect = (label, value) => h('label', { class: 'field' }, h('span', { class: 'muted small' }, label),
+    h('select', {},
+      h('option', { value: '', selected: value == null }, 'Auto'),
+      h('option', { value: 'yes', selected: value === true }, 'Yes'),
+      h('option', { value: 'no', selected: value === false }, 'No')));
+  const link = h('input', { placeholder: 'Link (optional), e.g. website or download', inputMode: 'url', autocapitalize: 'none', maxLength: 500, value: g.link || '' });
+  const players = h('input', { placeholder: 'e.g. 8', inputMode: 'numeric', type: 'number', min: 1, max: 1000, value: g.players ?? '' });
+  const lan = flagSelect('LAN', g.lan);
+  const online = flagSelect('Online', g.online);
+  const flag = (el) => ({ yes: true, no: false })[el.querySelector('select').value] ?? null;
+  return {
+    el: h('div', { class: 'stack' },
+      link,
+      h('div', { class: 'fields' },
+        h('label', { class: 'field' }, h('span', { class: 'muted small' }, 'Max players'), players),
+        lan, online)),
+    values: () => ({
+      link: link.value.trim() || null,
+      players: players.value ? Number(players.value) : null,
+      lan: flag(lan),
+      online: flag(online),
+    }),
+    reset: () => {
+      link.value = '';
+      players.value = '';
+      lan.querySelector('select').value = '';
+      online.querySelector('select').value = '';
+    },
+  };
+}
+
+// Steam cover; falls back to the placeholder if the image cannot load.
+function coverImg(src) {
+  const img = h('img', { class: 'cover', src, alt: '', loading: 'lazy', width: 92, height: 43 });
+  img.addEventListener('error', () => img.replaceWith(h('div', { class: 'cover ph' }, '🎮')), { once: true });
+  return img;
+}
+
+function linkLabel(u) {
+  try {
+    return new URL(u).hostname.replace(/^www\./, '');
+  } catch {
+    return 'Link';
   }
 }
 
@@ -199,6 +309,8 @@ function showRoom(roomId, user) {
   let draft = null; // array of game ids, the ballot being edited
   let draftPollId = null;
   let draftDirty = false;
+  let editingId = null; // game whose details are being edited
+  let editor = null; // { id, fields } kept across live re-renders so typing is not lost
   let closed = false;
 
   const title = h('h1', {}, '…');
@@ -206,21 +318,79 @@ function showRoom(roomId, user) {
   const membersBox = h('div', { class: 'panel' });
   const voteBox = h('div');
   const gamesList = h('div');
-  const gameInput = h('input', { placeholder: 'Add a game, e.g. Trackmania', maxLength: 60 });
+  // Add-game form: type a name, optionally pick the matching Steam game, optionally add a link.
+  const gameInput = h('input', { placeholder: 'Add a game, e.g. Trackmania', maxLength: 60, autocomplete: 'off' });
+  const addDetails = detailFields();
+  const suggestions = h('div', { class: 'suggest' });
+  const picked = h('div');
+  let pickedSteam = null; // { appid, name }
+  let searchTimer;
+  let searchSeq = 0;
+
+  function renderPicked() {
+    fill(picked, pickedSteam && h('div', { class: 'chip steam-chip' },
+      h('span', {}, '✓ Steam: '), h('strong', {}, pickedSteam.name),
+      h('button', { type: 'button', class: 'link', 'aria-label': 'Not this Steam game', onclick: () => { pickedSteam = null; renderPicked(); } }, '✕')));
+  }
+  gameInput.addEventListener('input', () => {
+    if (pickedSteam && gameInput.value.trim() !== pickedSteam.name) {
+      pickedSteam = null;
+      renderPicked();
+    }
+    clearTimeout(searchTimer);
+    const q = gameInput.value.trim();
+    if (q.length < 2 || pickedSteam) return fill(suggestions);
+    searchTimer = setTimeout(async () => {
+      const seq = ++searchSeq;
+      const res = await api('GET', `/api/steam/search?q=${encodeURIComponent(q)}`).catch(() => ({ items: [] }));
+      if (seq !== searchSeq || pickedSteam) return;
+      fill(suggestions, res.items.length > 0 && [
+        h('div', { class: 'muted small' }, 'On Steam? Pick it to show price and player info:'),
+        res.items.map((it) => h('button', {
+          type: 'button',
+          class: 'suggest-item',
+          onclick: () => {
+            pickedSteam = { appid: it.appid, name: it.name };
+            gameInput.value = it.name;
+            fill(suggestions);
+            renderPicked();
+          },
+        },
+          it.image ? h('img', { src: it.image, alt: '', loading: 'lazy' }) : h('span', { class: 'thumb-ph' }),
+          h('span', { class: 'grow' }, it.name),
+          h('span', { class: 'muted small' }, it.price || '')),
+        ),
+        h('div', { class: 'muted small' }, 'Not on Steam? Just tap Add.'),
+      ]);
+    }, 300);
+  });
+
   const addForm = h('form', {
-    class: 'row',
+    class: 'stack',
     onsubmit: (e) => {
       e.preventDefault();
       const name = gameInput.value.trim();
       if (!name) return;
       attempt(async () => {
-        await api('POST', `/api/rooms/${roomId}/games`, { name });
+        await api('POST', `/api/rooms/${roomId}/games`, {
+          name,
+          appid: pickedSteam?.appid ?? null,
+          ...addDetails.values(),
+        });
         gameInput.value = '';
+        addDetails.reset();
+        pickedSteam = null;
+        renderPicked();
+        fill(suggestions);
         toast(`Added ${name}`);
         refresh();
       });
     },
-  }, h('div', { class: 'grow' }, gameInput), h('button', {}, 'Add'));
+  },
+    h('div', { class: 'row' }, h('div', { class: 'grow' }, gameInput), h('button', {}, 'Add')),
+    picked,
+    suggestions,
+    h('details', { class: 'more' }, h('summary', {}, 'More: link, players, LAN / online'), addDetails.el));
 
   fill(app, 
     h('div', { class: 'between' },
@@ -277,6 +447,29 @@ function showRoom(roomId, user) {
 
   const nameOf = (id) => state.members.find((m) => m.id === id)?.username || 'Someone';
 
+  function gameEditor(g) {
+    if (!editor || editor.id !== g.id) editor = { id: g.id, fields: detailFields(g) };
+    const { fields } = editor;
+    return h('form', {
+      class: 'editor stack',
+      onsubmit: (e) => {
+        e.preventDefault();
+        attempt(async () => {
+          await api('PATCH', `/api/rooms/${roomId}/games/${g.id}`, fields.values());
+          editingId = null;
+          editor = null;
+          toast(`Saved ${g.name}`);
+          refresh();
+        });
+      },
+    },
+      h('div', { class: 'muted small' }, 'Empty or "Auto" uses Steam data where available.'),
+      fields.el,
+      h('div', { class: 'row' },
+        h('button', { class: 'grow' }, 'Save'),
+        h('button', { type: 'button', class: 'ghost', onclick: () => { editingId = null; editor = null; render(); } }, 'Cancel')));
+  }
+
   function render() {
     const { room, me } = state;
     title.textContent = room.name;
@@ -303,10 +496,22 @@ function showRoom(roomId, user) {
     // games
     fill(gamesList, state.games.length
       ? h('ul', { class: 'list' }, state.games.map((g) =>
-          h('li', {},
+          h('li', { class: 'game' },
+            g.info?.image ? coverImg(g.info.image) : h('div', { class: 'cover ph' }, '🎮'),
             h('div', { class: 'grow' },
-              h('div', {}, g.name),
-              h('div', { class: 'muted small' }, `added by ${g.added_by_name}`)),
+              h('div', {}, h('strong', {}, g.name)),
+              gameDetails(g),
+              h('div', { class: 'muted small' }, `added by ${g.added_by_name}`),
+              editingId === g.id && gameEditor(g)),
+            (g.added_by === me.id || isHost) && h('button', {
+              class: 'icon',
+              title: 'Edit',
+              'aria-label': `Edit ${g.name}`,
+              onclick: () => {
+                editingId = editingId === g.id ? null : g.id;
+                render();
+              },
+            }, '✎'),
             (g.added_by === me.id || isHost) && h('button', {
               class: 'icon',
               title: 'Remove',
@@ -402,8 +607,12 @@ function showRoom(roomId, user) {
         : h('p', { class: 'muted' }, 'Tap games below in the order you want to play them. Rank as many as you like.'),
       unranked.length > 0 && h('div', {},
         h('div', { class: 'muted small', style: 'margin-bottom:8px' }, ranked.length ? 'Tap to add your next choice:' : 'Tap your first choice:'),
-        unranked.map((o) => h('button', { class: 'pick', onclick: () => change([...ranked, o.id]) },
-          h('span', {}, o.name), h('span', { class: 'muted' }, `+ #${ranked.length + 1}`)))),
+        unranked.map((o) => {
+          const g = state.games.find((x) => x.id === o.id);
+          return h('button', { class: 'pick', onclick: () => change([...ranked, o.id]) },
+            h('span', { class: 'grow' }, h('span', {}, o.name), g && gameDetails(g, { compact: true })),
+            h('span', { class: 'muted' }, `+ #${ranked.length + 1}`));
+        })),
       h('button', {
         class: 'big',
         disabled: submitted,

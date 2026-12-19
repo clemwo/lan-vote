@@ -4,7 +4,9 @@ Pick what your LAN party plays next.
 
 - Sign up with a username and password.
 - Create a party, or join one with its 6-letter code or invite link.
-- Anyone in the party can add games, like Trackmania.
+- Anyone in the party can add games, like Trackmania. While typing, matching Steam games are suggested; pick one to show its **price** (in €, with discounts), whether it supports **LAN**, **online** or **same-PC** play, and a link to its store page.
+- Games that are not on Steam (for example free or open-source games) can be added too, with an optional **link** (website or download page).
+- Anyone who added a game, and the host, can set the **max player count** and **LAN / online** by hand. Manual values win over Steam's data.
 - Start a **live vote**. Everyone ranks as many games as they like, and results update on every screen as ballots come in.
 - The winner is decided by **ranked choice (instant runoff)**. If no game has more than half of the first choices, the game with the fewest is eliminated and those ballots move to their next choice, until one game has a majority. You can expand the results to see every round.
 
@@ -29,6 +31,12 @@ npm start
 
 Everyone on the same network opens `http://<laptop-ip>:3000`. Data is stored in `lan-vote.db` (SQLite) next to the code.
 
+## Where game info comes from
+
+- **Steam store** (public, no API key): search, price, and the LAN/online/split-screen categories. Steam's categories are not always complete; for example, Counter-Strike 2 is only tagged "Multi-player". The app counts plain multiplayer and cross-platform multiplayer as online.
+- **PCGamingWiki** (best effort): player counts per mode. Its servers often block requests from cloud hosts, so the app works fine without it, and players can enter the max player count themselves.
+- Steam data is cached in the database and refreshed every 6 hours.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -37,6 +45,10 @@ Everyone on the same network opens `http://<laptop-ip>:3000`. Data is stored in 
 | `DATABASE_URL` | – | Postgres connection string. If unset, SQLite is used. |
 | `SQLITE_FILE` | `lan-vote.db` | SQLite file location |
 | `PGSSL` | auto | `on` / `off` to force SSL for Postgres |
+| `STEAM_CC` | `de` | Steam store country, which decides the currency |
+| `STEAM_LANG` | `german` | Steam store language |
+
+Behind an HTTP proxy, start Node with `NODE_USE_ENV_PROXY=1` so the Steam lookups use `HTTPS_PROXY`.
 
 ## Development
 
@@ -44,4 +56,4 @@ Everyone on the same network opens `http://<laptop-ip>:3000`. Data is stored in 
 npm test   # vote-counting tests
 ```
 
-Code layout: `server.js` (API and live updates via Server-Sent Events), `db.js` (SQLite/Postgres), `irv.js` (vote counting), `public/` (frontend, no build step).
+Code layout: `server.js` (API and live updates via Server-Sent Events), `db.js` (SQLite/Postgres), `irv.js` (vote counting), `steam.js` (Steam and PCGamingWiki lookups), `public/` (frontend, no build step).
