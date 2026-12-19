@@ -2,8 +2,9 @@
 
 Pick what your LAN party plays next.
 
-- Sign up with a username and password.
+- Join as a **guest** with just a name, or sign up with a username and password. A guest's phone remembers them for 30 days, and a guest can set a password later to keep the account. Guest names are reserved, so nobody else can take them.
 - Create a party, or join one with its 6-letter code or invite link.
+- The host can **remove people** from the party. Removed people cannot rejoin with the code until the host lets them back in, and their vote in a running poll is dropped.
 - Anyone in the party can add games, like Trackmania. While typing, matching Steam games are suggested; pick one to show its **price** (in €, with discounts), whether it supports **LAN**, **online** or **same-PC** play, and a link to its store page.
 - Games that are not on Steam (for example free or open-source games) can be added too, with an optional **link** (website or download page).
 - Anyone who added a game, and the host, can set the **max player count** and **LAN / online** by hand. Manual values win over Steam's data.

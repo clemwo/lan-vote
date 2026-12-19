@@ -200,7 +200,7 @@ window.addEventListener('hashchange', router);
 // ---------- login / register ----------
 
 function showAuth() {
-  let mode = 'login';
+  let mode = 'guest';
   const err = h('div', { class: 'error' });
   const username = h('input', { placeholder: 'Username', autocomplete: 'username', autocapitalize: 'none', maxLength: 24 });
   const password = h('input', { placeholder: 'Password', type: 'password', autocomplete: 'current-password' });
@@ -210,15 +210,22 @@ function showAuth() {
   function setMode(m) {
     mode = m;
     fill(tabs, 
+      h('button', { type: 'button', class: mode === 'guest' ? 'on' : '', onclick: () => setMode('guest') }, 'Guest'),
       h('button', { type: 'button', class: mode === 'login' ? 'on' : '', onclick: () => setMode('login') }, 'Log in'),
-      h('button', { type: 'button', class: mode === 'register' ? 'on' : '', onclick: () => setMode('register') }, 'Create account'),
+      h('button', { type: 'button', class: mode === 'register' ? 'on' : '', onclick: () => setMode('register') }, 'Sign up'),
     );
-    submit.textContent = mode === 'login' ? 'Log in' : 'Create account';
+    submit.textContent = { guest: 'Join as guest', login: 'Log in', register: 'Create account' }[mode];
+    username.placeholder = mode === 'login' ? 'Username' : 'Your name';
+    password.hidden = mode === 'guest';
+    hint.textContent = mode === 'guest'
+      ? 'No password needed. This phone remembers you for 30 days, and you can set a password later.'
+      : '';
     password.autocomplete = mode === 'login' ? 'current-password' : 'new-password';
     password.placeholder = mode === 'login' ? 'Password' : 'Password (6+ characters)';
     err.textContent = '';
   }
-  setMode('login');
+  const hint = h('p', { class: 'muted small', style: 'margin:0' });
+  setMode('guest');
 
   const form = h('form', {
     class: 'stack',
@@ -227,9 +234,10 @@ function showAuth() {
       err.textContent = '';
       submit.disabled = true;
       try {
-        await api('POST', mode === 'login' ? '/api/login' : '/api/register', {
+        const url = { guest: '/api/guest', login: '/api/login', register: '/api/register' }[mode];
+        await api('POST', url, {
           username: username.value,
-          password: password.value,
+          password: mode === 'guest' ? undefined : password.value,
         });
         router();
       } catch (e2) {
@@ -238,7 +246,7 @@ function showAuth() {
         submit.disabled = false;
       }
     },
-  }, username, password, err, submit);
+  }, username, password, hint, err, submit);
 
   fill(app, 
     h('div', { class: 'hero' }, h('div', { class: 'logo' }, '🎮'), h('h1', {}, 'LAN Vote'),
@@ -289,11 +297,32 @@ function showHome(me) {
     h('div', { class: 'between' },
       h('h1', {}, '🎮 LAN Vote'),
       h('button', { class: 'link', onclick: logout }, 'Log out')),
-    h('p', { class: 'muted' }, 'Logged in as ', h('strong', {}, me.user.username)),
+    h('p', { class: 'muted' }, 'Logged in as ', h('strong', {}, me.user.username), me.user.guest ? ' (guest)' : ''),
+    me.user.guest && guestUpgrade(),
     h('div', { class: 'panel' }, h('h2', {}, 'Your parties'), list),
     h('div', { class: 'panel stack' }, h('h2', {}, 'Join a party'), join),
     h('div', { class: 'panel stack' }, h('h2', {}, 'Host a new party'), create),
   );
+}
+
+// Lets a guest set a password, so they keep their account and can log in elsewhere.
+function guestUpgrade() {
+  const pw = h('input', { type: 'password', placeholder: 'New password (6+ characters)', autocomplete: 'new-password' });
+  const box = h('div', { class: 'panel stack' },
+    h('p', { class: 'muted small', style: 'margin:0' },
+      "You're a guest. If you log out or switch phones, this name is gone. Set a password to keep it:"),
+    h('form', {
+      class: 'row',
+      onsubmit: (e) => {
+        e.preventDefault();
+        attempt(async () => {
+          await api('POST', '/api/me/password', { password: pw.value });
+          toast('Password saved. You can now log in anywhere.');
+          router();
+        });
+      },
+    }, h('div', { class: 'grow' }, pw), h('button', {}, 'Save')));
+  return box;
 }
 
 async function logout() {
@@ -411,6 +440,12 @@ function showRoom(roomId, user) {
     es.addEventListener('changed', () => {
       clearTimeout(refreshTimer);
       refreshTimer = setTimeout(refresh, 80);
+    });
+    es.addEventListener('kicked', () => {
+      closed = true;
+      es.close();
+      alert('The host removed you from this party.');
+      location.hash = '';
     });
     es.onerror = () => {
       // EventSource reconnects by itself; make sure we are still logged in.
@@ -536,7 +571,33 @@ function showRoom(roomId, user) {
           h('span', { class: 'dot' + (online.has(m.id) ? ' on' : '') }),
           m.username,
           m.id === room.ownerId && h('span', { class: 'muted small' }, 'host'),
-          voted.has(m.id) && h('span', { class: 'badge' }, '✓ voted')))),
+          m.guest && h('span', { class: 'muted small' }, 'guest'),
+          voted.has(m.id) && h('span', { class: 'badge' }, '✓ voted'),
+          isHost && m.id !== me.id && h('button', {
+            class: 'kick',
+            title: 'Remove from party',
+            'aria-label': `Remove ${m.username}`,
+            onclick: () => {
+              if (!confirm(`Remove ${m.username} from the party? They cannot rejoin with the code unless you let them back in.`)) return;
+              attempt(async () => {
+                await api('POST', `/api/rooms/${roomId}/members/${m.id}/kick`, {});
+                toast(`${m.username} was removed`);
+                refresh();
+              });
+            },
+          }, '✕')))),
+      isHost && state.banned.length > 0 && h('div', { class: 'stack', style: 'margin-top:10px' },
+        h('div', { class: 'muted small' }, 'Removed from this party:'),
+        h('ul', { class: 'list' }, state.banned.map((b) => h('li', {},
+          h('span', { class: 'grow' }, b.username),
+          h('button', {
+            class: 'ghost',
+            onclick: () => attempt(async () => {
+              await api('DELETE', `/api/rooms/${roomId}/bans/${b.id}`);
+              toast(`${b.username} can join again`);
+              refresh();
+            }),
+          }, 'Let back in'))))),
       !isHost && h('button', {
         class: 'link small',
         onclick: () => {

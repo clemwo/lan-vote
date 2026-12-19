@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS ballots (
   updated_at BIGINT NOT NULL,
   PRIMARY KEY (poll_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS bans (
+  room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at BIGINT NOT NULL,
+  PRIMARY KEY (room_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS game_info (
   appid INTEGER PRIMARY KEY,
   data TEXT,
@@ -72,6 +78,8 @@ const MIGRATIONS = [
   'ALTER TABLE games ADD COLUMN players INTEGER',
   'ALTER TABLE games ADD COLUMN lan INTEGER',
   'ALTER TABLE games ADD COLUMN online INTEGER',
+  // Guests sign in with a name only; their pass_hash is ''.
+  'ALTER TABLE users ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0',
 ];
 
 export async function openDb() {

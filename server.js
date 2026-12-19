@@ -128,7 +128,7 @@ async function currentUser(req) {
   const token = parseCookies(req.headers.cookie).sid;
   if (!token) return null;
   const row = await db.get(
-    `SELECT u.id, u.username, s.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`,
+    `SELECT u.id, u.username, u.is_guest, s.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`,
     [token],
   );
   if (!row) return null;
@@ -136,7 +136,7 @@ async function currentUser(req) {
     await db.run('DELETE FROM sessions WHERE token = ?', [token]);
     return null;
   }
-  return { id: row.id, username: row.username, token };
+  return { id: row.id, username: row.username, guest: !!row.is_guest, token };
 }
 const auth = route(async (req, res, next) => {
   req.user = await currentUser(req);
@@ -163,6 +163,17 @@ function broadcast(roomId) {
   if (!set) return;
   for (const l of set) l.res.write(`event: changed\ndata: {}\n\n`);
 }
+// Tells a removed user's open pages that they are out, and closes their streams.
+function disconnectUser(roomId, userId) {
+  const set = listeners.get(roomId);
+  if (!set) return;
+  for (const l of [...set]) {
+    if (l.userId !== userId) continue;
+    l.res.write(`event: kicked\ndata: {}\n\n`);
+    l.res.end();
+    set.delete(l);
+  }
+}
 function onlineUserIds(roomId) {
   return [...new Set([...(listeners.get(roomId) || [])].map((l) => l.userId))];
 }
@@ -173,9 +184,46 @@ setInterval(() => {
 
 // ---------- auth routes ----------
 
+function cleanUsername(value) {
+  const username = cleanName(value, 24, 'Name');
+  if (!/^[\p{L}\p{N}_.\- ]+$/u.test(username)) fail(400, 'Names may use letters, numbers, spaces, _ . -');
+  return username;
+}
+
+// Guest sign-in: a name, no password. The name is reserved like a normal
+// username, so nobody else can use it while the guest exists.
+app.post('/api/guest', route(async (req, res) => {
+  const key = `guest:${req.ip}`;
+  if (tooManyAttempts(key)) fail(429, 'Too many new guests from here, try again in a few minutes');
+  const username = cleanUsername(req.body.username);
+  const exists = await db.get('SELECT id FROM users WHERE username_lower = ?', [username.toLowerCase()]);
+  if (exists) fail(409, 'That name is taken, pick another one');
+  let user;
+  try {
+    user = await db.get(
+      `INSERT INTO users (username, username_lower, pass_hash, created_at, is_guest) VALUES (?, ?, '', ?, 1) RETURNING id, username`,
+      [username, username.toLowerCase(), now()],
+    );
+  } catch {
+    fail(409, 'That name is taken, pick another one');
+  }
+  noteFailure(key); // counts guest creations: at most 10 per 10 minutes per IP
+  await startSession(req, res, user.id);
+  res.json({ user: { ...user, guest: true } });
+}));
+
+// A guest can set a password to keep their account and log in on other devices.
+app.post('/api/me/password', auth, route(async (req, res) => {
+  if (!req.user.guest) fail(400, 'You already have a password');
+  const password = req.body.password;
+  if (typeof password !== 'string' || password.length < 6) fail(400, 'Password must be at least 6 characters');
+  if (password.length > 200) fail(400, 'Password is too long');
+  await db.run('UPDATE users SET pass_hash = ?, is_guest = 0 WHERE id = ?', [await hashPassword(password), req.user.id]);
+  res.json({ ok: true });
+}));
+
 app.post('/api/register', route(async (req, res) => {
-  const username = cleanName(req.body.username, 24, 'Username');
-  if (!/^[\p{L}\p{N}_.\- ]+$/u.test(username)) fail(400, 'Username may use letters, numbers, spaces, _ . -');
+  const username = cleanUsername(req.body.username);
   const password = req.body.password;
   if (typeof password !== 'string' || password.length < 6) fail(400, 'Password must be at least 6 characters');
   if (password.length > 200) fail(400, 'Password is too long');
@@ -201,7 +249,8 @@ app.post('/api/login', route(async (req, res) => {
   const keys = [`ip:${req.ip}`, `u:${username}`];
   if (keys.some(tooManyAttempts)) fail(429, 'Too many attempts, try again in a few minutes');
   const row = await db.get('SELECT id, username, pass_hash FROM users WHERE username_lower = ?', [username]);
-  if (!row || !(await checkPassword(password, row.pass_hash))) {
+  // Guests have no password (empty pass_hash) and cannot log in this way.
+  if (!row || !row.pass_hash || !(await checkPassword(password, row.pass_hash))) {
     keys.forEach(noteFailure);
     fail(401, 'Wrong username or password');
   }
@@ -226,7 +275,7 @@ app.get('/api/me', route(async (req, res) => {
      WHERE m.user_id = ? ORDER BY m.joined_at DESC`,
     [user.id],
   );
-  res.json({ user: { id: user.id, username: user.username }, rooms: rooms.map((r) => ({ ...r, members: Number(r.members) })) });
+  res.json({ user: { id: user.id, username: user.username, guest: user.guest }, rooms: rooms.map((r) => ({ ...r, members: Number(r.members) })) });
 }));
 
 // ---------- rooms ----------
@@ -260,6 +309,8 @@ app.post('/api/rooms/join', auth, route(async (req, res) => {
   const code = typeof req.body.code === 'string' ? req.body.code.trim().toUpperCase() : '';
   const room = await db.get('SELECT id, name, code FROM rooms WHERE code = ?', [code]);
   if (!room) fail(404, 'No party with that code');
+  const banned = await db.get('SELECT 1 AS x FROM bans WHERE room_id = ? AND user_id = ?', [room.id, req.user.id]);
+  if (banned) fail(403, 'The host removed you from this party');
   const member = await db.get('SELECT 1 AS x FROM memberships WHERE room_id = ? AND user_id = ?', [room.id, req.user.id]);
   if (!member) {
     await db.run('INSERT INTO memberships (room_id, user_id, joined_at) VALUES (?, ?, ?)', [room.id, req.user.id, now()]);
@@ -272,6 +323,38 @@ app.post('/api/rooms/:roomId/leave', auth, route(async (req, res) => {
   const room = await requireMember(req);
   if (room.owner_id === req.user.id) fail(400, 'The host cannot leave their own party');
   await db.run('DELETE FROM memberships WHERE room_id = ? AND user_id = ?', [room.id, req.user.id]);
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+app.post('/api/rooms/:roomId/members/:userId/kick', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  if (room.owner_id !== req.user.id) fail(403, 'Only the host can remove people');
+  const userId = Number(req.params.userId);
+  if (userId === room.owner_id) fail(400, 'The host cannot remove themselves');
+  const member = await db.get('SELECT 1 AS x FROM memberships WHERE room_id = ? AND user_id = ?', [room.id, userId]);
+  if (!member) fail(404, 'That person is not in this party');
+  await db.tx(async (t) => {
+    await t.run('DELETE FROM memberships WHERE room_id = ? AND user_id = ?', [room.id, userId]);
+    await t.run(
+      `INSERT INTO bans (room_id, user_id, created_at) VALUES (?, ?, ?) ON CONFLICT (room_id, user_id) DO NOTHING`,
+      [room.id, userId, now()],
+    );
+    // Their vote in a running poll no longer counts.
+    await t.run(
+      `DELETE FROM ballots WHERE user_id = ? AND poll_id IN (SELECT id FROM polls WHERE room_id = ? AND status = 'open')`,
+      [userId, room.id],
+    );
+  });
+  disconnectUser(room.id, userId);
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+app.delete('/api/rooms/:roomId/bans/:userId', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  if (room.owner_id !== req.user.id) fail(403, 'Only the host can do that');
+  await db.run('DELETE FROM bans WHERE room_id = ? AND user_id = ?', [room.id, Number(req.params.userId)]);
   broadcast(room.id);
   res.json({ ok: true });
 }));
@@ -298,9 +381,19 @@ async function pollState(poll, userId) {
 app.get('/api/rooms/:roomId', auth, route(async (req, res) => {
   const room = await requireMember(req);
   const members = await db.all(
-    `SELECT u.id, u.username FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.room_id = ? ORDER BY m.joined_at`,
+    `SELECT u.id, u.username, u.is_guest FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.room_id = ? ORDER BY m.joined_at`,
     [room.id],
   );
+  for (const m of members) {
+    m.guest = !!m.is_guest;
+    delete m.is_guest;
+  }
+  const banned = room.owner_id === req.user.id
+    ? await db.all(
+        'SELECT u.id, u.username FROM bans b JOIN users u ON u.id = b.user_id WHERE b.room_id = ? ORDER BY b.created_at DESC',
+        [room.id],
+      )
+    : [];
   const games = await db.all(
     `SELECT g.id, g.name, g.added_by, g.steam_appid, g.link, g.players, g.lan, g.online, u.username AS added_by_name
      FROM games g JOIN users u ON u.id = g.added_by WHERE g.room_id = ? ORDER BY g.name_lower`,
@@ -317,6 +410,7 @@ app.get('/api/rooms/:roomId', auth, route(async (req, res) => {
     me: { id: req.user.id, username: req.user.username },
     room: { id: room.id, name: room.name, code: room.code, ownerId: room.owner_id },
     members,
+    banned,
     online: onlineUserIds(room.id),
     games,
     poll: poll ? await pollState(poll, req.user.id) : null,
