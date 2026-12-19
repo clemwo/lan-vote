@@ -401,7 +401,9 @@ async function pollState(poll, userId) {
   const options = await db.all('SELECT game_id AS id, name FROM poll_options WHERE poll_id = ? ORDER BY name', [poll.id]);
   const ballotRows = await db.all('SELECT user_id, ranking FROM ballots WHERE poll_id = ?', [poll.id]);
   const ballots = ballotRows.map((b) => JSON.parse(b.ranking));
-  const result = instantRunoff(options.map((o) => o.id), ballots);
+  // Results stay secret while the vote is open, so nobody votes tactically
+  // or follows the crowd. They are revealed when the vote ends.
+  const result = poll.status === 'open' ? null : instantRunoff(options.map((o) => o.id), ballots);
   const mine = ballotRows.find((b) => b.user_id === userId);
   return {
     id: poll.id,

@@ -8,8 +8,8 @@ Pick what your LAN party plays next.
 - Anyone in the party can add games, like Trackmania. While typing, matching Steam games are suggested; pick one to show its **price** (in €, with discounts), whether it supports **LAN**, **online** or **same-PC** play, and a link to its store page.
 - Games that are not on Steam (for example free or open-source games) can be added too, with an optional **link** (website or download page).
 - Anyone who added a game, and the host, can set the **max player count** and **LAN / online** by hand. Manual values win over Steam's data.
-- Start a **live vote**. Everyone ranks as many games as they like, and results update on every screen as ballots come in. The vote shows who it is still waiting for.
-- The vote **ends by itself** once everyone who is online has voted. Someone whose connection drops (for example, their phone screen turns off) still counts as online for 45 seconds, so the vote does not end before they could vote. The person who started the vote, or the host, can also end it early, cancel it, or **restart** it: all ballots are discarded and a new vote starts with the current game list.
+- Start a **live vote**. Everyone ranks as many games as they like. The vote shows who it is still waiting for. Results stay **hidden** while the vote runs, also from the API, so nobody follows the crowd.
+- The vote **ends by itself** once everyone who is online has voted. Someone whose connection drops (for example, their phone screen turns off) still counts as online for 45 seconds, so the vote does not end before they could vote. The person who started the vote, or the host, can also **reveal the results** early, cancel the vote, or **restart** it: all ballots are discarded and a new vote starts with the current game list.
 - The winner is decided by **ranked choice (instant runoff)**. If no game has more than half of the first choices, the game with the fewest is eliminated and those ballots move to their next choice, until one game has a majority. You can expand the results to see every round.
 
 ## Deploy on Render (free)

@@ -699,10 +699,8 @@ function showRoom(roomId, user) {
           const online = new Set(state.online);
           const voted = new Set(poll.voterIds);
           const waiting = state.members.filter((m) => online.has(m.id) && !voted.has(m.id));
-          return h('p', { class: 'muted small', style: 'margin:0' },
-            waiting.length
-              ? `Waiting for ${waiting.map((m) => m.username).join(', ')}. The results show up by themselves once everyone online has voted.`
-              : 'The results show up by themselves once everyone online has voted.');
+          return waiting.length > 0 && h('p', { class: 'muted small', style: 'margin:0' },
+            `Waiting for ${waiting.map((m) => m.username).join(', ')}.`);
         })(),
         (() => {
           const inVote = new Set(poll.options.map((o) => o.id));
@@ -714,21 +712,23 @@ function showRoom(roomId, user) {
         })(),
         ballot),
       h('div', { class: 'panel stack' },
-        h('h2', { style: 'margin:0' }, 'Results so far'),
-        resultsView(poll, false),
+        h('h2', { style: 'margin:0' }, 'Results'),
+        h('p', { class: 'muted', style: 'margin:0' },
+          `🔒 Hidden until everyone online has voted${canManage ? ', or until you reveal them' : ' or the vote is ended'}.`),
         canManage && h('div', { class: 'row', style: 'flex-wrap:wrap' },
           h('button', {
-            class: 'grow',
+            class: 'big',
             onclick: () => {
-              if (!confirm('End the vote and show the final result?')) return;
+              if (!confirm('End the vote now and show the results to everyone?')) return;
               attempt(async () => {
                 await api('POST', `/api/rooms/${roomId}/polls/current/close`, {});
                 refresh();
               });
             },
-          }, 'End vote'),
+          }, '📊 Reveal results'),
           h('button', {
             class: 'ghost',
+            style: 'flex:1',
             onclick: () => {
               if (!confirm('Start the vote over? All ballots are discarded and everyone votes again, with the current game list.')) return;
               attempt(async () => {
@@ -740,6 +740,7 @@ function showRoom(roomId, user) {
           }, '↻ Restart'),
           h('button', {
             class: 'danger',
+            style: 'flex:1',
             onclick: () => {
               if (!confirm('Cancel this vote? All ballots are discarded.')) return;
               attempt(async () => {
