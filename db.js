@@ -103,6 +103,7 @@ const MIGRATIONS = [
   'ALTER TABLE polls ADD COLUMN reveal_mode TEXT', // how the results were revealed: instant, quick or cinematic
   'ALTER TABLE ratings ADD COLUMN soren INTEGER', // is Sören too good at this game? 1 yes, 0 no
   'ALTER TABLE rooms ADD COLUMN reveal_mode TEXT', // the host's last choice, also used when the vote ends by itself
+  'ALTER TABLE users ADD COLUMN steam TEXT', // Steam name, friend code or profile link, shown to the party
 ];
 
 export async function openDb() {

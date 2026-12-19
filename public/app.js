@@ -364,9 +364,68 @@ function showHome(me) {
     h('p', { class: 'muted' }, 'Logged in as ', h('strong', {}, me.user.username), me.user.guest ? ' (guest)' : ''),
     me.user.guest && guestUpgrade(),
     h('div', { class: 'panel' }, h('h2', {}, 'Your parties'), list),
+    h('div', { class: 'panel stack' }, h('h2', {}, '🎮 Your Steam name'),
+      steamForm(me.user.steam, { onSaved: (v) => { me.user.steam = v; } })),
     h('div', { class: 'panel stack' }, h('h2', {}, 'Join a party'), join),
     h('div', { class: 'panel stack' }, h('h2', {}, 'Host a new party'), create),
   );
+}
+
+// ---------- Steam names ----------
+
+// A Steam profile link for what someone typed, when there is one: a
+// steamcommunity.com link or a 17-digit SteamID. Names and friend codes have no link.
+function steamUrl(v) {
+  const m = v.match(/^(?:https?:\/\/)?(?:www\.)?steamcommunity\.com\/(id|profiles)\/([^\s/?#]+)/i);
+  if (m) return `https://steamcommunity.com/${m[1].toLowerCase()}/${m[2]}`;
+  if (/^7656\d{13}$/.test(v)) return `https://steamcommunity.com/profiles/${v}`;
+  return null;
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Copied');
+  } catch {
+    prompt('Copy this:', text);
+  }
+}
+
+function steamView(v) {
+  const url = steamUrl(v);
+  const label = v.match(/steamcommunity\.com\/(?:id|profiles)\/([^\s/?#]+)/i)?.[1] || v;
+  const shown = /^7656\d{13}$/.test(label) ? 'Steam profile' : label; // a bare SteamID says nothing to people
+  return h('span', { class: 'steam-name' },
+    url ? h('a', { href: url, target: '_blank', rel: 'noopener' }, `${shown} ↗`) : h('span', {}, shown),
+    h('button', { type: 'button', class: 'link small', 'aria-label': `Copy ${shown}`, onclick: () => copyText(v) }, 'Copy'));
+}
+
+// Form to set your Steam name. Everyone in your parties sees it.
+function steamForm(current, { onSaved, onCancel } = {}) {
+  const input = h('input', {
+    value: current || '',
+    placeholder: 'Steam name, friend code or profile link',
+    maxLength: 100,
+    autocomplete: 'off',
+    'aria-label': 'Your Steam name',
+  });
+  return h('form', {
+    class: 'stack',
+    onsubmit: (e) => {
+      e.preventDefault();
+      attempt(async () => {
+        const r = await api('POST', '/api/me/profile', { steam: input.value });
+        toast(r.steam ? 'Steam name saved' : 'Steam name removed');
+        onSaved?.(r.steam);
+      });
+    },
+  },
+    input,
+    h('div', { class: 'muted small' },
+      'Everyone in your parties can see it, so they can add you on Steam. Your friend code is in Steam under Friends → Add a Friend.'),
+    h('div', { class: 'row' },
+      h('button', { class: 'grow' }, 'Save'),
+      onCancel && h('button', { type: 'button', class: 'ghost', onclick: onCancel }, 'Cancel')));
 }
 
 // Lets a guest set a password, so they keep their account and can log in elsewhere.
@@ -406,6 +465,7 @@ function showRoom(roomId, user) {
   let editor = null; // { id, fields } kept across live re-renders so typing is not lost
   let rater = null; // { id, values } the rating being edited, kept across live re-renders
   let closed = false;
+  let steamEditor = null; // the open Steam name form, kept across live re-renders
   let show = null; // the result show that is playing: { pollId, close }
 
   const title = h('h1', {}, '…');
@@ -577,6 +637,32 @@ function showRoom(roomId, user) {
 
   const nameOf = (id) => state.members.find((m) => m.id === id)?.username || 'Someone';
 
+  // Everyone's Steam names, so people can add each other as friends.
+  function steamList() {
+    const mine = state.members.find((m) => m.id === state.me.id);
+    const listed = state.members.filter((m) => m.steam);
+    return h('div', { class: 'stack', style: 'margin-top:14px; gap:8px' },
+      h('div', { class: 'muted small' }, '🎮 Steam names'),
+      listed.length
+        ? h('ul', { class: 'list steam-list' }, listed.map((m) => h('li', {},
+            h('strong', { class: 'steam-user' }, m.username),
+            h('span', { class: 'grow' }, steamView(m.steam)))))
+        : h('p', { class: 'muted small', style: 'margin:0' }, 'Nobody has added their Steam name yet.'),
+      steamEditor || h('button', {
+        type: 'button',
+        class: 'link small',
+        style: 'align-self:flex-start',
+        onclick: () => {
+          steamEditor = steamForm(mine?.steam, {
+            onSaved: () => { steamEditor = null; refresh(); },
+            onCancel: () => { steamEditor = null; render(); },
+          });
+          render();
+          steamEditor.querySelector('input').focus();
+        },
+      }, mine?.steam ? '✎ Change your Steam name' : '+ Add your Steam name'));
+  }
+
   function gameRater(g) {
     if (!rater || rater.id !== g.id) rater = { id: g.id, values: { fun: null, setup: null, length: null, skill: null, soren: null, ...(g.myRating || {}) } };
     const { values } = rater;
@@ -738,6 +824,7 @@ function showRoom(roomId, user) {
               });
             },
           }, '✕')))),
+      steamList(),
       isHost && state.banned.length > 0 && h('div', { class: 'stack', style: 'margin-top:10px' },
         h('div', { class: 'muted small' }, 'Removed from this party:'),
         h('ul', { class: 'list' }, state.banned.map((b) => h('li', {},

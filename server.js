@@ -137,7 +137,7 @@ async function currentUser(req) {
   const token = parseCookies(req.headers.cookie).sid;
   if (!token) return null;
   const row = await db.get(
-    `SELECT u.id, u.username, u.is_guest, s.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`,
+    `SELECT u.id, u.username, u.is_guest, u.steam, s.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`,
     [token],
   );
   if (!row) return null;
@@ -145,7 +145,7 @@ async function currentUser(req) {
     await db.run('DELETE FROM sessions WHERE token = ?', [token]);
     return null;
   }
-  return { id: row.id, username: row.username, guest: !!row.is_guest, token };
+  return { id: row.id, username: row.username, guest: !!row.is_guest, steam: row.steam || null, token };
 }
 const auth = route(async (req, res, next) => {
   req.user = await currentUser(req);
@@ -308,6 +308,19 @@ app.post('/api/logout', route(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// Profile: the Steam name (or friend code or profile link) everyone in your
+// parties can see, so people can add each other as friends.
+app.post('/api/me/profile', auth, route(async (req, res) => {
+  const steam = req.body.steam;
+  if (steam != null && typeof steam !== 'string') fail(400, 'steam must be text');
+  const clean = (steam || '').trim().replace(/\s+/g, ' ');
+  if (clean.length > 100) fail(400, 'Steam name is too long (100 characters at most)');
+  await db.run('UPDATE users SET steam = ? WHERE id = ?', [clean || null, req.user.id]);
+  const rooms = await db.all('SELECT room_id FROM memberships WHERE user_id = ?', [req.user.id]);
+  for (const r of rooms) broadcast(r.room_id);
+  res.json({ ok: true, steam: clean || null });
+}));
+
 app.get('/api/me', route(async (req, res) => {
   const user = await currentUser(req);
   if (!user) return res.json({ user: null });
@@ -318,7 +331,7 @@ app.get('/api/me', route(async (req, res) => {
      WHERE m.user_id = ? ORDER BY m.joined_at DESC`,
     [user.id],
   );
-  res.json({ user: { id: user.id, username: user.username, guest: user.guest }, rooms: rooms.map((r) => ({ ...r, members: Number(r.members) })) });
+  res.json({ user: { id: user.id, username: user.username, guest: user.guest, steam: user.steam }, rooms: rooms.map((r) => ({ ...r, members: Number(r.members) })) });
 }));
 
 // ---------- rooms ----------
@@ -435,12 +448,13 @@ async function pollState(poll, userId) {
 app.get('/api/rooms/:roomId', auth, route(async (req, res) => {
   const room = await requireMember(req);
   const members = await db.all(
-    `SELECT u.id, u.username, u.is_guest FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.room_id = ? ORDER BY m.joined_at`,
+    `SELECT u.id, u.username, u.is_guest, u.steam FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.room_id = ? ORDER BY m.joined_at`,
     [room.id],
   );
   for (const m of members) {
     m.guest = !!m.is_guest;
     delete m.is_guest;
+    m.steam = m.steam || null;
   }
   const banned = room.owner_id === req.user.id
     ? await db.all(

@@ -373,3 +373,8 @@ button.link.small { font-size: 13px; padding: 0; }
 .standings .names { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .standings .shared-tag { display: block; font-size: 12px; color: var(--gold); }
 .standings .votes { flex: none; white-space: nowrap; }
+
+.steam-list li { gap: 10px; flex-wrap: wrap; }
+.steam-user { flex: none; }
+.steam-name { display: inline-flex; gap: 10px; align-items: baseline; flex-wrap: wrap; overflow-wrap: anywhere; min-width: 0; }
+.steam-name a { color: var(--accent-2); }
