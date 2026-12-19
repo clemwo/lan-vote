@@ -58,6 +58,24 @@ function formatCents(cents, currency) {
   }
 }
 
+// Disk space from the system requirements, e.g. "Speicherplatz: 15 GB verfügbarer
+// Speicherplatz" or "Hard Drive: 200 MB". Only lines labelled as disk space count,
+// because "Speicher" / "Memory" alone means RAM. Returns GB or null.
+export function diskGbFromRequirements(html) {
+  if (typeof html !== 'string') return null;
+  const items = html.match(/<li>[\s\S]*?<\/li>/gi) || [];
+  for (const li of items) {
+    const text = li.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!/^(Speicherplatz|Festplatte\w*|Storage|Hard\s*(Drive|Disk)[\w ]*)\s*:/i.test(text)) continue;
+    const m = text.match(/(\d+(?:[.,]\d+)?)\s*(TB|GB|MB)/i);
+    if (!m) continue;
+    const n = Number(m[1].replace(',', '.'));
+    const gb = { TB: n * 1024, GB: n, MB: n / 1024 }[m[2].toUpperCase()];
+    return Math.round(gb * 10) / 10;
+  }
+  return null;
+}
+
 async function steamDetails(appid) {
   const url = `https://store.steampowered.com/api/appdetails?appids=${appid}&cc=${CC}&l=${LANG}`;
   const data = await getJson(url);
@@ -80,6 +98,7 @@ async function steamDetails(appid) {
         }
       : null,
     released: d.release_date?.coming_soon ? 'soon' : null,
+    diskGb: diskGbFromRequirements(d.pc_requirements?.minimum) ?? diskGbFromRequirements(d.pc_requirements?.recommended),
     modes: {
       // Steam often tags online games only as "Multi-player" (Counter-Strike 2)
       // or "Cross-Platform Multiplayer" (Trackmania), so those count as online too.
@@ -157,6 +176,7 @@ export async function fetchGameInfo(appid) {
     url: s?.url ?? `https://store.steampowered.com/app/${appid}/`,
     wiki: p?.page ?? null,
     free: s?.free ?? false,
+    diskGb: s?.diskGb ?? null,
     price: s?.price ?? null,
     online: mode('online'),
     lan: mode('lan'),

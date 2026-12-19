@@ -101,6 +101,12 @@ function cleanPlayers(value) {
   if (!Number.isInteger(n) || n < 1 || n > 1000) fail(400, 'Players must be a number from 1 to 1000');
   return n;
 }
+function cleanSize(value) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0 || n > 10000) fail(400, 'Disk space must be a number of GB from 0.1 to 10000');
+  return Math.round(n * 10) / 10;
+}
 // true / false / null (unknown, use Steam data)
 function cleanFlag(value) {
   if (value == null || value === '') return null;
@@ -437,12 +443,13 @@ app.get('/api/rooms/:roomId', auth, route(async (req, res) => {
       )
     : [];
   const games = await db.all(
-    `SELECT g.id, g.name, g.added_by, g.steam_appid, g.gog_id, g.link, g.players, g.lan, g.online, u.username AS added_by_name
+    `SELECT g.id, g.name, g.added_by, g.steam_appid, g.gog_id, g.link, g.players, g.size_gb, g.lan, g.online, u.username AS added_by_name
      FROM games g JOIN users u ON u.id = g.added_by WHERE g.room_id = ? ORDER BY g.name_lower`,
     [room.id],
   );
   const poll = await db.get('SELECT * FROM polls WHERE room_id = ? ORDER BY id DESC LIMIT 1', [room.id]);
   await attachStoreData(games, room.id);
+  await attachRatings(games, req.user.id);
   for (const g of games) {
     g.lan = g.lan == null ? null : !!g.lan;
     g.online = g.online == null ? null : !!g.online;
@@ -561,7 +568,9 @@ async function attachStoreData(games, roomId) {
   const byKey = new Map(rows.map((r) => [r.cache_key, r]));
   for (const [key, lookup] of wanted) {
     const row = byKey.get(key);
-    if (!row || row.fetched_at < now() - INFO_TTL) refreshCache(lookup, [roomId]);
+    // Steam entries cached before disk space was added are refreshed right away.
+    const outdated = key.startsWith('steam:') && row?.data && !row.data.includes('"diskGb"');
+    if (!row || outdated || row.fetched_at < now() - INFO_TTL) refreshCache(lookup, [roomId]);
   }
   const read = (key) => {
     const row = byKey.get(key);
@@ -606,6 +615,7 @@ app.post('/api/rooms/:roomId/games', auth, route(async (req, res) => {
   const name = cleanName(req.body.name, 60, 'Game name');
   const link = cleanLink(req.body.link);
   const players = cleanPlayers(req.body.players);
+  const sizeGb = cleanSize(req.body.sizeGb);
   const lan = cleanFlag(req.body.lan);
   const online = cleanFlag(req.body.online);
   let appid = null;
@@ -631,9 +641,9 @@ app.post('/api/rooms/:roomId/games', auth, route(async (req, res) => {
   }
   try {
     await db.run(
-      `INSERT INTO games (room_id, name, name_lower, added_by, created_at, steam_appid, gog_id, link, players, lan, online)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [room.id, name, name.toLowerCase(), req.user.id, now(), appid, gogId, link, players, lan, online],
+      `INSERT INTO games (room_id, name, name_lower, added_by, created_at, steam_appid, gog_id, link, players, size_gb, lan, online)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [room.id, name, name.toLowerCase(), req.user.id, now(), appid, gogId, link, players, sizeGb, lan, online],
     );
   } catch {
     fail(409, `${name} is already on the list`);
@@ -661,6 +671,7 @@ app.patch('/api/rooms/:roomId/games/:gameId', auth, route(async (req, res) => {
   const changes = {};
   if ('link' in req.body) changes.link = cleanLink(req.body.link);
   if ('players' in req.body) changes.players = cleanPlayers(req.body.players);
+  if ('sizeGb' in req.body) changes.size_gb = cleanSize(req.body.sizeGb);
   if ('lan' in req.body) changes.lan = cleanFlag(req.body.lan);
   if ('online' in req.body) changes.online = cleanFlag(req.body.online);
   const keys = Object.keys(changes); // fixed column names from the lines above, never user input
@@ -670,6 +681,55 @@ app.patch('/api/rooms/:roomId/games/:gameId', auth, route(async (req, res) => {
   broadcast(room.id);
   res.json({ ok: true });
 }));
+
+// ---------- ratings ----------
+
+const RATING_KEYS = ['fun', 'setup', 'length', 'skill'];
+
+// Each member rates a game on up to four 1..5 scales; null clears one.
+app.post('/api/rooms/:roomId/games/:gameId/rating', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  const game = await db.get('SELECT id FROM games WHERE id = ? AND room_id = ?', [Number(req.params.gameId), room.id]);
+  if (!game) fail(404, 'Game not found');
+  const values = RATING_KEYS.map((k) => {
+    const v = req.body[k];
+    if (v == null || v === '') return null;
+    if (!Number.isInteger(v) || v < 1 || v > 5) fail(400, `${k} must be a whole number from 1 to 5`);
+    return v;
+  });
+  if (values.every((v) => v === null)) {
+    await db.run('DELETE FROM ratings WHERE game_id = ? AND user_id = ?', [game.id, req.user.id]);
+  } else {
+    await db.run(
+      `INSERT INTO ratings (game_id, user_id, fun, setup, length, skill, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (game_id, user_id) DO UPDATE SET fun = excluded.fun, setup = excluded.setup,
+         length = excluded.length, skill = excluded.skill, updated_at = excluded.updated_at`,
+      [game.id, req.user.id, ...values, now()],
+    );
+  }
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+// Averages per game ({ count, fun, setup, length, skill }, each average or null)
+// and the viewer's own rating.
+async function attachRatings(games, userId) {
+  if (!games.length) return;
+  const rows = await db.all(
+    `SELECT game_id, user_id, fun, setup, length, skill FROM ratings WHERE game_id IN (${games.map(() => '?').join(',')})`,
+    games.map((g) => g.id),
+  );
+  for (const g of games) {
+    const mine = rows.filter((r) => r.game_id === g.id);
+    const avg = (k) => {
+      const vals = mine.map((r) => r[k]).filter((v) => v != null);
+      return vals.length ? Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10 : null;
+    };
+    g.ratings = { count: mine.length, ...Object.fromEntries(RATING_KEYS.map((k) => [k, avg(k)])) };
+    const own = mine.find((r) => r.user_id === userId);
+    g.myRating = own ? Object.fromEntries(RATING_KEYS.map((k) => [k, own[k]])) : null;
+  }
+}
 
 app.delete('/api/rooms/:roomId/games/:gameId', auth, route(async (req, res) => {
   const room = await requireMember(req);

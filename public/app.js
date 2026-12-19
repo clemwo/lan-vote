@@ -104,6 +104,7 @@ function gameDetails(g, { compact = false } = {}) {
     modeBadge('Online', perMode(modes.online)),
     modeBadge('Same PC', perMode(modes.local)),
     g.players && h('span', { class: 'tag' }, h('span', { class: 'players' }, `👥 up to ${g.players}`)),
+    (g.size_gb ?? info?.diskGb) != null && h('span', { class: 'tag', title: 'Disk space' }, `💾 ${formatGb(g.size_gb ?? info.diskGb)}`),
     info?.multiplayer && !modes.lan && !modes.online && !modes.local && h('span', { class: 'tag' }, 'Multiplayer'),
     info?.coop && h('span', { class: 'tag' }, 'Co-op'),
     info?.singleplayerOnly && !g.lan && !g.online && h('span', { class: 'tag dim' }, 'Singleplayer only'),
@@ -127,6 +128,7 @@ function gameDetails(g, { compact = false } = {}) {
 }
 
 const usd = (n) => `$${n.toFixed(2)}`;
+const formatGb = (gb) => (gb < 1 ? `${Math.round(gb * 1024)} MB` : `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`);
 
 // Prices in other stores (CheapShark, USD). Compact: just the cheapest.
 function dealsView(d, { compact }) {
@@ -147,6 +149,31 @@ function dealsView(d, { compact }) {
     h('ul', { class: 'deal-list' }, rows));
 }
 
+// ---------- ratings ----------
+
+const SCALES = [
+  { key: 'fun', label: 'Fun', values: ['★', '★★', '★★★', '★★★★', '★★★★★'] },
+  { key: 'setup', label: 'Setup effort', hint: 'until it finally runs', values: ['Plug & play', 'Easy', 'Some setup', 'Fiddly', 'Painful'] },
+  { key: 'length', label: 'Round length', values: ['< 10 min', '10–30 min', '30–60 min', '1–2 h', '2 h+'] },
+  { key: 'skill', label: 'Luck or skill', values: ['Pure luck', 'Mostly luck', 'Mixed', 'Mostly skill', 'Pure skill'] },
+];
+const scaleLabel = (key, avg) => SCALES.find((s) => s.key === key).values[Math.min(4, Math.max(0, Math.round(avg) - 1))];
+
+// One line with the averages, e.g. "★ 4.3 · Plug & play · 10–30 min · Mostly skill · 5 ratings".
+function ratingSummary(g, { compact = false } = {}) {
+  const r = g.ratings;
+  if (!r?.count) return null;
+  const parts = [
+    r.fun != null && h('span', { class: 'stars' }, `★ ${r.fun.toFixed(1)}`),
+    !compact && r.setup != null && h('span', { title: 'Setup effort' }, `🔧 ${scaleLabel('setup', r.setup)}`),
+    r.length != null && h('span', { title: 'Round length' }, `⏱ ${scaleLabel('length', r.length)}`),
+    !compact && r.skill != null && h('span', { title: 'Luck or skill' }, `🎲 ${scaleLabel('skill', r.skill)}`),
+  ].filter(Boolean);
+  if (!parts.length) return null;
+  return h('div', { class: 'rating-summary small' }, parts,
+    !compact && h('span', { class: 'muted' }, `${r.count} ${r.count === 1 ? 'rating' : 'ratings'}`));
+}
+
 // Fields for link, max players, LAN and online. Used when adding and when editing a game.
 function detailFields(g = {}) {
   const flagSelect = (label, value) => h('label', { class: 'field' }, h('span', { class: 'muted small' }, label),
@@ -156,6 +183,7 @@ function detailFields(g = {}) {
       h('option', { value: 'no', selected: value === false }, 'No')));
   const link = h('input', { placeholder: 'Link (optional), e.g. website or download', inputMode: 'url', autocapitalize: 'none', maxLength: 500, value: g.link || '' });
   const players = h('input', { placeholder: 'e.g. 8', inputMode: 'numeric', type: 'number', min: 1, max: 1000, value: g.players ?? '' });
+  const size = h('input', { placeholder: 'e.g. 20', inputMode: 'decimal', type: 'number', min: 0.1, max: 10000, step: 0.1, value: g.size_gb ?? '' });
   const lan = flagSelect('LAN', g.lan);
   const online = flagSelect('Online', g.online);
   const flag = (el) => ({ yes: true, no: false })[el.querySelector('select').value] ?? null;
@@ -164,16 +192,19 @@ function detailFields(g = {}) {
       link,
       h('div', { class: 'fields' },
         h('label', { class: 'field' }, h('span', { class: 'muted small' }, 'Max players'), players),
+        h('label', { class: 'field' }, h('span', { class: 'muted small' }, 'Disk (GB)'), size),
         lan, online)),
     values: () => ({
       link: link.value.trim() || null,
       players: players.value ? Number(players.value) : null,
+      sizeGb: size.value ? Number(size.value) : null,
       lan: flag(lan),
       online: flag(online),
     }),
     reset: () => {
       link.value = '';
       players.value = '';
+      size.value = '';
       lan.querySelector('select').value = '';
       online.querySelector('select').value = '';
     },
@@ -366,6 +397,7 @@ function showRoom(roomId, user) {
   let draftDirty = false;
   let editingId = null; // game whose details are being edited
   let editor = null; // { id, fields } kept across live re-renders so typing is not lost
+  let rater = null; // { id, values } the rating being edited, kept across live re-renders
   let closed = false;
 
   const title = h('h1', {}, '…');
@@ -448,7 +480,7 @@ function showRoom(roomId, user) {
     h('div', { class: 'row' }, h('div', { class: 'grow' }, gameInput), h('button', {}, 'Add')),
     picked,
     suggestions,
-    h('details', { class: 'more' }, h('summary', {}, 'More: link, players, LAN / online'), addDetails.el));
+    h('details', { class: 'more' }, h('summary', {}, 'More: link, players, disk space, LAN / online'), addDetails.el));
 
   fill(app, 
     h('div', { class: 'between' },
@@ -511,6 +543,39 @@ function showRoom(roomId, user) {
 
   const nameOf = (id) => state.members.find((m) => m.id === id)?.username || 'Someone';
 
+  function gameRater(g) {
+    if (!rater || rater.id !== g.id) rater = { id: g.id, values: { fun: null, setup: null, length: null, skill: null, ...(g.myRating || {}) } };
+    const { values } = rater;
+    const rows = SCALES.map((sc) => h('div', { class: 'scale' },
+      h('div', { class: 'small' }, h('strong', {}, sc.label), sc.hint ? h('span', { class: 'muted' }, ` (${sc.hint})`) : null),
+      h('div', { class: 'seg' + (sc.key === 'fun' ? ' stars-seg' : '') }, sc.values.map((label, i) => h('button', {
+        type: 'button',
+        class: values[sc.key] === i + 1 ? 'on' : '',
+        'aria-pressed': String(values[sc.key] === i + 1),
+        'aria-label': `${sc.label}: ${label}`,
+        onclick: () => {
+          values[sc.key] = values[sc.key] === i + 1 ? null : i + 1; // tap again to clear
+          render();
+        },
+      }, sc.key === 'fun' ? '★'.repeat(i + 1) : label)))));
+    const close = () => { rater = null; render(); };
+    return h('div', { class: 'editor li-full stack' },
+      h('div', { class: 'muted small' }, 'Your rating. Skip anything you do not know; tap again to clear.'),
+      rows,
+      h('div', { class: 'row' },
+        h('button', {
+          type: 'button',
+          class: 'grow',
+          onclick: () => attempt(async () => {
+            await api('POST', `/api/rooms/${roomId}/games/${g.id}/rating`, values);
+            rater = null;
+            toast(`Rated ${g.name}`);
+            refresh();
+          }),
+        }, 'Save rating'),
+        h('button', { type: 'button', class: 'ghost', onclick: close }, 'Cancel')));
+  }
+
   function gameEditor(g) {
     if (!editor || editor.id !== g.id) editor = { id: g.id, fields: detailFields(g) };
     const { fields } = editor;
@@ -565,7 +630,16 @@ function showRoom(roomId, user) {
             h('div', { class: 'grow' },
               h('div', {}, h('strong', {}, g.name)),
               gameDetails(g),
-              h('div', { class: 'muted small' }, `added by ${g.added_by_name}`)),
+              ratingSummary(g),
+              h('div', { class: 'muted small' }, `added by ${g.added_by_name} · `,
+                h('button', {
+                  type: 'button',
+                  class: 'link small',
+                  onclick: () => {
+                    rater = rater?.id === g.id ? null : { id: g.id, values: { fun: null, setup: null, length: null, skill: null, ...(g.myRating || {}) } };
+                    render();
+                  },
+                }, g.myRating ? '⭐ Your rating' : '⭐ Rate'))),
             (g.added_by === me.id || isHost) && h('button', {
               class: 'icon',
               title: 'Edit',
@@ -588,6 +662,7 @@ function showRoom(roomId, user) {
               },
             }, '✕'),
             g.deals?.deals?.length > 0 && h('div', { class: 'li-full' }, dealsView(g.deals, { compact: false })),
+            rater?.id === g.id && gameRater(g),
             editingId === g.id && gameEditor(g))))
       : h('p', { class: 'muted' }, 'No games yet. Add the first one!'));
 
@@ -703,7 +778,7 @@ function showRoom(roomId, user) {
         unranked.map((o) => {
           const g = state.games.find((x) => x.id === o.id);
           return h('button', { class: 'pick', onclick: () => change([...ranked, o.id]) },
-            h('span', { class: 'grow' }, h('span', {}, o.name), g && gameDetails(g, { compact: true })),
+            h('span', { class: 'grow' }, h('span', {}, o.name), g && gameDetails(g, { compact: true }), g && ratingSummary(g, { compact: true })),
             h('span', { class: 'muted' }, `+ #${ranked.length + 1}`));
         })),
       h('button', {

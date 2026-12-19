@@ -63,6 +63,16 @@ CREATE TABLE IF NOT EXISTS bans (
   created_at BIGINT NOT NULL,
   PRIMARY KEY (room_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS ratings (
+  game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  fun INTEGER,     -- 1..5 stars
+  setup INTEGER,   -- 1 plug & play .. 5 painful to get running
+  length INTEGER,  -- 1 under 10 min .. 5 over 2 hours per round
+  skill INTEGER,   -- 1 pure luck .. 5 pure skill
+  updated_at BIGINT NOT NULL,
+  PRIMARY KEY (game_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS store_cache (
   cache_key TEXT PRIMARY KEY,
   data TEXT,
@@ -89,6 +99,7 @@ const MIGRATIONS = [
   // 1 when a vote ended by itself because everyone online had voted.
   'ALTER TABLE polls ADD COLUMN auto_closed INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE games ADD COLUMN gog_id INTEGER',
+  'ALTER TABLE games ADD COLUMN size_gb REAL', // disk space entered by hand
 ];
 
 export async function openDb() {
