@@ -5,7 +5,7 @@ Pick what your LAN party plays next.
 - Join as a **guest** with just a name, or sign up with a username and password. A guest's phone remembers them for 30 days, and a guest can set a password later to keep the account. Guest names are reserved, so nobody else can take them.
 - Create a party, or join one with its 6-letter code or invite link.
 - The host can **remove people** from the party. Removed people cannot rejoin with the code until the host lets them back in, and their vote in a running poll is dropped.
-- Anyone in the party can add games, like Trackmania. While typing, matching Steam games are suggested; pick one to show its **price** (in €, with discounts), whether it supports **LAN**, **online** or **same-PC** play, and a link to its store page.
+- Anyone in the party can add games, like Trackmania. While typing, matching **Steam** and **GOG** games are suggested; pick one to show its **price** (in €, with discounts), whether it supports **LAN**, **online** or **same-PC** play, and a link to its store page. Every game also gets a **price comparison** across PC stores (Steam, GOG, Epic Games Store, Ubisoft Store, Fanatical, GreenManGaming and more), cheapest first.
 - Games that are not on Steam (for example free or open-source games) can be added too, with an optional **link** (website or download page).
 - Anyone who added a game, and the host, can set the **max player count** and **LAN / online** by hand. Manual values win over Steam's data.
 - Start a **live vote**. Everyone ranks as many games as they like. The vote shows who it is still waiting for. Results stay **hidden** while the vote runs, also from the API, so nobody follows the crowd.
@@ -37,7 +37,9 @@ Everyone on the same network opens `http://<laptop-ip>:3000`. Data is stored in 
 
 - **Steam store** (public, no API key): search, price, and the LAN/online/split-screen categories. Steam's categories are not always complete; for example, Counter-Strike 2 is only tagged "Multi-player". The app counts plain multiplayer and cross-platform multiplayer as online.
 - **PCGamingWiki** (best effort): player counts per mode. Its servers often block requests from cloud hosts, so the app works fine without it, and players can enter the max player count themselves.
-- Steam data is cached in the database and refreshed every 6 hours.
+- **GOG catalog** (public, no API key): search, price in € and multiplayer / co-op features. GOG does not say whether multiplayer is LAN or online.
+- **CheapShark** (public, no API key): prices in all stores it tracks, in US dollars. Games are matched by Steam app id, or by exact title. EA app and Battle.net publish no prices, so they are not included. Free games have no prices.
+- Store data is cached in the database and refreshed every 6 hours. CheapShark lookups run one at a time to stay within its rate limits.
 
 ## Configuration
 
@@ -49,6 +51,7 @@ Everyone on the same network opens `http://<laptop-ip>:3000`. Data is stored in 
 | `PGSSL` | auto | `on` / `off` to force SSL for Postgres |
 | `STEAM_CC` | `de` | Steam store country, which decides the currency |
 | `STEAM_LANG` | `german` | Steam store language |
+| `GOG_CC` / `GOG_CURRENCY` | `DE` / `EUR` | GOG store country and currency |
 | `ONLINE_GRACE_MS` | `45000` | How long someone counts as online after their connection drops |
 
 Behind an HTTP proxy, start Node with `NODE_USE_ENV_PROXY=1` so the Steam lookups use `HTTPS_PROXY`.
@@ -59,4 +62,4 @@ Behind an HTTP proxy, start Node with `NODE_USE_ENV_PROXY=1` so the Steam lookup
 npm test   # vote-counting tests
 ```
 
-Code layout: `server.js` (API and live updates via Server-Sent Events), `db.js` (SQLite/Postgres), `irv.js` (vote counting), `steam.js` (Steam and PCGamingWiki lookups), `public/` (frontend, no build step).
+Code layout: `server.js` (API and live updates via Server-Sent Events), `db.js` (SQLite/Postgres), `irv.js` (vote counting), `steam.js` (Steam and PCGamingWiki lookups), `stores.js` (GOG and CheapShark), `public/` (frontend, no build step).

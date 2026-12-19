@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
 import { instantRunoff } from './irv.js';
 import { searchSteam, fetchGameInfo } from './steam.js';
+import { searchGog, fetchGogInfo, fetchDeals, normalizeTitle } from './stores.js';
 
 const scrypt = promisify(crypto.scrypt);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -436,14 +437,13 @@ app.get('/api/rooms/:roomId', auth, route(async (req, res) => {
       )
     : [];
   const games = await db.all(
-    `SELECT g.id, g.name, g.added_by, g.steam_appid, g.link, g.players, g.lan, g.online, u.username AS added_by_name
+    `SELECT g.id, g.name, g.added_by, g.steam_appid, g.gog_id, g.link, g.players, g.lan, g.online, u.username AS added_by_name
      FROM games g JOIN users u ON u.id = g.added_by WHERE g.room_id = ? ORDER BY g.name_lower`,
     [room.id],
   );
   const poll = await db.get('SELECT * FROM polls WHERE room_id = ? ORDER BY id DESC LIMIT 1', [room.id]);
-  const info = await infoFor([...new Set(games.map((g) => g.steam_appid).filter(Boolean))], room.id);
+  await attachStoreData(games, room.id);
   for (const g of games) {
-    g.info = g.steam_appid ? info[g.steam_appid] ?? null : null;
     g.lan = g.lan == null ? null : !!g.lan;
     g.online = g.online == null ? null : !!g.online;
   }
@@ -491,73 +491,112 @@ app.get('/api/rooms/:roomId/events', auth, route(async (req, res) => {
   });
 }));
 
-// ---------- Steam game info ----------
+// ---------- game info from stores (Steam, GOG) and prices (CheapShark) ----------
+//
+// Everything fetched from outside is cached in store_cache under a key:
+//   steam:<appid>         Steam store info
+//   gog:<id>              GOG catalog info
+//   deals:steam:<appid>   prices in all stores, found via the Steam app id
+//   deals:title:<title>   prices in all stores, found via the exact title
 
 const INFO_TTL = 6 * 3600_000; // prices change; refresh every 6 hours
 const INFO_RETRY = 10 * 60_000; // after a failed lookup, wait before trying again
-const refreshing = new Map(); // appid -> Promise
+const refreshing = new Map(); // key -> Promise
 
-// Fetches fresh info for appid, stores it, and tells the given rooms.
-function refreshInfo(appid, roomIds = []) {
-  if (refreshing.has(appid)) return refreshing.get(appid);
-  const p = (async () => {
-    try {
-      const info = await fetchGameInfo(appid);
-      await upsertInfo(appid, info ? JSON.stringify(info) : null, now());
-    } catch (e) {
-      console.warn(`Game info for ${appid} failed: ${e.message}`);
-      // Keep old data if we have it; remember the failure so we do not hammer Steam.
-      const old = await db.get('SELECT data FROM game_info WHERE appid = ?', [appid]);
-      await upsertInfo(appid, old?.data ?? null, now() - INFO_TTL + INFO_RETRY);
-    } finally {
-      refreshing.delete(appid);
-    }
-    roomIds.forEach(broadcast);
-  })();
-  refreshing.set(appid, p);
-  return p;
-}
-function upsertInfo(appid, data, fetchedAt) {
-  return db.run(
-    `INSERT INTO game_info (appid, data, fetched_at) VALUES (?, ?, ?)
-     ON CONFLICT (appid) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at`,
-    [appid, data, fetchedAt],
-  );
+// CheapShark rate-limits bursts, so its lookups run one after another.
+let dealsQueue = Promise.resolve();
+function queued(fn) {
+  const run = dealsQueue.then(fn, fn);
+  dealsQueue = run.then(() => new Promise((r) => setTimeout(r, 250)), () => new Promise((r) => setTimeout(r, 250)));
+  return run;
 }
 
-// Returns cached info for the given appids and refreshes stale entries in the background.
-async function infoFor(appids, roomId) {
-  const out = {};
-  if (!appids.length) return out;
-  const rows = await db.all(
-    `SELECT appid, data, fetched_at FROM game_info WHERE appid IN (${appids.map(() => '?').join(',')})`,
-    appids,
-  );
-  const byId = new Map(rows.map((r) => [r.appid, r]));
-  for (const id of appids) {
-    const row = byId.get(id);
-    if (row?.data) out[id] = JSON.parse(row.data);
-    if (!row || row.fetched_at < now() - INFO_TTL) refreshInfo(id, [roomId]);
-  }
+// What to look up for a game: [{ key, fetch }].
+function lookupsFor(g) {
+  const out = [];
+  if (g.steam_appid) out.push({ key: `steam:${g.steam_appid}`, fetch: () => fetchGameInfo(g.steam_appid) });
+  else if (g.gog_id) out.push({ key: `gog:${g.gog_id}`, fetch: () => fetchGogInfo(g.gog_id, g.name) });
+  const dealsKey = g.steam_appid ? `deals:steam:${g.steam_appid}` : `deals:title:${normalizeTitle(g.name)}`;
+  out.push({ key: dealsKey, fetch: () => queued(() => fetchDeals({ steamAppId: g.steam_appid, title: g.name })) });
   return out;
 }
 
+// Fetches fresh data for key, stores it, and tells the given rooms.
+function refreshCache({ key, fetch }, roomIds = []) {
+  if (refreshing.has(key)) return refreshing.get(key);
+  const p = (async () => {
+    try {
+      const data = await fetch();
+      await upsertCache(key, data ? JSON.stringify(data) : null, now());
+    } catch (e) {
+      console.warn(`Lookup ${key} failed: ${e.message}`);
+      // Keep old data if we have it; remember the failure so we do not hammer the store.
+      const old = await db.get('SELECT data FROM store_cache WHERE cache_key = ?', [key]);
+      await upsertCache(key, old?.data ?? null, now() - INFO_TTL + INFO_RETRY);
+    } finally {
+      refreshing.delete(key);
+    }
+    roomIds.forEach(broadcast);
+  })();
+  refreshing.set(key, p);
+  return p;
+}
+function upsertCache(key, data, fetchedAt) {
+  return db.run(
+    `INSERT INTO store_cache (cache_key, data, fetched_at) VALUES (?, ?, ?)
+     ON CONFLICT (cache_key) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at`,
+    [key, data, fetchedAt],
+  );
+}
+
+// Adds g.info (store page data) and g.deals (prices elsewhere) to each game,
+// from the cache, and refreshes missing or stale entries in the background.
+async function attachStoreData(games, roomId) {
+  const wanted = new Map(); // key -> lookup
+  for (const g of games) for (const l of lookupsFor(g)) wanted.set(l.key, l);
+  const keys = [...wanted.keys()];
+  const rows = keys.length
+    ? await db.all(`SELECT cache_key, data, fetched_at FROM store_cache WHERE cache_key IN (${keys.map(() => '?').join(',')})`, keys)
+    : [];
+  const byKey = new Map(rows.map((r) => [r.cache_key, r]));
+  for (const [key, lookup] of wanted) {
+    const row = byKey.get(key);
+    if (!row || row.fetched_at < now() - INFO_TTL) refreshCache(lookup, [roomId]);
+  }
+  const read = (key) => {
+    const row = byKey.get(key);
+    return row?.data ? JSON.parse(row.data) : null;
+  };
+  for (const g of games) {
+    // lookupsFor gives [storeInfo, deals] for store games and [deals] for the rest.
+    const ls = lookupsFor(g);
+    g.info = ls.length > 1 ? read(ls[0].key) : null;
+    g.deals = read(ls[ls.length - 1].key);
+  }
+}
+
+// Search Steam and GOG together. GOG results that are also on Steam are left out.
 const searchCache = new Map(); // term -> { at, items }
-app.get('/api/steam/search', auth, route(async (req, res) => {
+app.get('/api/games/search', auth, route(async (req, res) => {
   const q = String(req.query.q || '').trim().slice(0, 60);
   if (q.length < 2) return res.json({ items: [] });
   const key = q.toLowerCase();
   const hit = searchCache.get(key);
   if (hit && hit.at > now() - 3600_000) return res.json({ items: hit.items });
-  try {
-    const items = await searchSteam(q);
+  const [steam, gog] = await Promise.allSettled([searchSteam(q), searchGog(q)]);
+  if (steam.status === 'rejected') console.warn(`Steam search failed: ${steam.reason.message}`);
+  if (gog.status === 'rejected') console.warn(`GOG search failed: ${gog.reason.message}`);
+  const steamItems = steam.status === 'fulfilled' ? steam.value.map((i) => ({ ...i, source: 'steam' })) : [];
+  const onSteam = new Set(steamItems.map((i) => normalizeTitle(i.name)));
+  const gogItems = gog.status === 'fulfilled'
+    ? gog.value.filter((i) => !onSteam.has(normalizeTitle(i.name))).map((i) => ({ ...i, source: 'gog' }))
+    : [];
+  const items = [...steamItems.slice(0, 6), ...gogItems.slice(0, 4)];
+  if (steam.status === 'fulfilled' || gog.status === 'fulfilled') {
     searchCache.set(key, { at: now(), items });
     if (searchCache.size > 500) searchCache.delete(searchCache.keys().next().value);
-    res.json({ items });
-  } catch (e) {
-    console.warn(`Steam search failed: ${e.message}`);
-    res.json({ items: [], error: 'Steam search is not reachable right now' });
   }
+  res.json({ items, error: items.length === 0 && steam.status === 'rejected' && gog.status === 'rejected' ? 'Game search is not reachable right now' : undefined });
 }));
 
 // ---------- games ----------
@@ -570,9 +609,13 @@ app.post('/api/rooms/:roomId/games', auth, route(async (req, res) => {
   const lan = cleanFlag(req.body.lan);
   const online = cleanFlag(req.body.online);
   let appid = null;
+  let gogId = null;
   if (req.body.appid != null) {
     appid = Number(req.body.appid);
     if (!Number.isInteger(appid) || appid <= 0) fail(400, 'Invalid Steam app id');
+  } else if (req.body.gogId != null) {
+    gogId = Number(req.body.gogId);
+    if (!Number.isInteger(gogId) || gogId <= 0) fail(400, 'Invalid GOG id');
   }
   const count = await db.get('SELECT COUNT(*) AS n FROM games WHERE room_id = ?', [room.id]);
   if (Number(count.n) >= 200) fail(400, 'This party already has 200 games');
@@ -582,20 +625,26 @@ app.post('/api/rooms/:roomId/games', auth, route(async (req, res) => {
     const dupApp = await db.get('SELECT name FROM games WHERE room_id = ? AND steam_appid = ?', [room.id, appid]);
     if (dupApp) fail(409, `${dupApp.name} is already on the list`);
   }
+  if (gogId) {
+    const dupGog = await db.get('SELECT name FROM games WHERE room_id = ? AND gog_id = ?', [room.id, gogId]);
+    if (dupGog) fail(409, `${dupGog.name} is already on the list`);
+  }
   try {
     await db.run(
-      `INSERT INTO games (room_id, name, name_lower, added_by, created_at, steam_appid, link, players, lan, online)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [room.id, name, name.toLowerCase(), req.user.id, now(), appid, link, players, lan, online],
+      `INSERT INTO games (room_id, name, name_lower, added_by, created_at, steam_appid, gog_id, link, players, lan, online)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [room.id, name, name.toLowerCase(), req.user.id, now(), appid, gogId, link, players, lan, online],
     );
   } catch {
     fail(409, `${name} is already on the list`);
   }
-  // Fetch Steam data now so it shows up right away; give up waiting after a few seconds.
-  if (appid) {
-    const cached = await db.get('SELECT fetched_at FROM game_info WHERE appid = ?', [appid]);
+  // Fetch the store page data now so it shows up right away (prices follow in the
+  // background); give up waiting after a few seconds.
+  const [infoLookup] = lookupsFor({ steam_appid: appid, gog_id: gogId, name });
+  if (appid || gogId) {
+    const cached = await db.get('SELECT fetched_at FROM store_cache WHERE cache_key = ?', [infoLookup.key]);
     if (!cached || cached.fetched_at < now() - INFO_TTL) {
-      await Promise.race([refreshInfo(appid, [room.id]), new Promise((r) => setTimeout(r, 6000))]);
+      await Promise.race([refreshCache(infoLookup, [room.id]), new Promise((r) => setTimeout(r, 6000))]);
     }
   }
   broadcast(room.id);

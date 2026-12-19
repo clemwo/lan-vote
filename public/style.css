@@ -164,7 +164,7 @@ li.game { align-items: flex-start; flex-wrap: wrap; }
 .tag { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); color: var(--text); }
 .tag.dim { color: var(--muted); }
 .tag .players { color: var(--accent-2); }
-.price { font-size: 14px; white-space: nowrap; display: inline-flex; gap: 6px; align-items: baseline; margin-right: 2px; }
+.price { font-size: 14px; flex-wrap: wrap; display: inline-flex; gap: 6px; align-items: baseline; margin-right: 2px; }
 .price.free { color: var(--good); font-weight: 700; }
 .discount { font-size: 12px; font-weight: 700; background: var(--good); color: #062; padding: 1px 5px; border-radius: 4px; }
 .links { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 4px; }
@@ -198,3 +198,21 @@ details.more > .stack { margin-top: 10px; }
 }
 .kick:hover { color: var(--bad); }
 input[hidden] { display: none; }
+
+/* ---------- stores and prices ---------- */
+.store-badge { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px; background: #1b2838; color: #66c0f4; vertical-align: middle; }
+.store-badge.gog { background: #3b1d5e; color: #d7b4ff; }
+.deals { margin-top: 6px; }
+details.deals > summary { cursor: pointer; color: var(--text); font-weight: 400; list-style: none; }
+details.deals > summary::-webkit-details-marker { display: none; }
+details.deals > summary::before { content: '▸ '; color: var(--accent-2); }
+details.deals[open] > summary::before { content: '▾ '; }
+.deal-list { list-style: none; margin: 6px 0 0; padding: 0; }
+.deal-list li { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-top: 1px solid var(--line); }
+.deal-list a { color: var(--accent-2); text-decoration: none; }
+.deal-list span { white-space: nowrap; display: inline-flex; gap: 6px; align-items: baseline; }
+.li-full { flex-basis: 100%; min-width: 0; }
+.li-full .deals { margin-top: 0; }
+.deal-list a { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.deal-list span { flex: none; }
+.price > * { white-space: nowrap; }

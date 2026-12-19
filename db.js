@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS bans (
   created_at BIGINT NOT NULL,
   PRIMARY KEY (room_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS store_cache (
+  cache_key TEXT PRIMARY KEY,
+  data TEXT,
+  fetched_at BIGINT NOT NULL
+);
+-- Old Steam-only cache, replaced by store_cache.
 CREATE TABLE IF NOT EXISTS game_info (
   appid INTEGER PRIMARY KEY,
   data TEXT,
@@ -82,6 +88,7 @@ const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0',
   // 1 when a vote ended by itself because everyone online had voted.
   'ALTER TABLE polls ADD COLUMN auto_closed INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE games ADD COLUMN gog_id INTEGER',
 ];
 
 export async function openDb() {

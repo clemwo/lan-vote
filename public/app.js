@@ -59,7 +59,7 @@ async function attempt(fn) {
   }
 }
 
-// ---------- game details (Steam / PCGamingWiki) ----------
+// ---------- game details (Steam / GOG / PCGamingWiki / CheapShark) ----------
 
 const safeUrl = (u) => (typeof u === 'string' && /^https?:\/\//i.test(u) ? u : null);
 
@@ -104,21 +104,47 @@ function gameDetails(g, { compact = false } = {}) {
     modeBadge('Online', perMode(modes.online)),
     modeBadge('Same PC', perMode(modes.local)),
     g.players && h('span', { class: 'tag' }, h('span', { class: 'players' }, `👥 up to ${g.players}`)),
+    info?.multiplayer && !modes.lan && !modes.online && !modes.local && h('span', { class: 'tag' }, 'Multiplayer'),
     info?.coop && h('span', { class: 'tag' }, 'Co-op'),
     info?.singleplayerOnly && !g.lan && !g.online && h('span', { class: 'tag dim' }, 'Singleplayer only'),
   ].filter(Boolean);
   const links = compact ? [] : [
     g.steam_appid && h('a', { href: safeUrl(info?.url) || `https://store.steampowered.com/app/${g.steam_appid}/`, target: '_blank', rel: 'noopener noreferrer' }, 'Steam ↗'),
+    g.gog_id && safeUrl(info?.url) && h('a', { href: info.url, target: '_blank', rel: 'noopener noreferrer' }, 'GOG ↗'),
     safeUrl(info?.wiki) && h('a', { href: info.wiki, target: '_blank', rel: 'noopener noreferrer' }, 'PCGamingWiki ↗'),
     safeUrl(g.link) && h('a', { href: g.link, target: '_blank', rel: 'noopener noreferrer' }, `🔗 ${linkLabel(g.link)}`),
   ].filter(Boolean);
   const price = priceView(info);
-  if (!price && !tags.length && !links.length) {
-    return g.steam_appid && !info && !compact ? h('div', { class: 'muted small' }, 'Loading Steam info…') : null;
+  // The full price list is shown separately in full width (see dealsRow); the ballot shows the cheapest price.
+  const deals = compact ? dealsView(g.deals, { compact }) : null;
+  if (!price && !tags.length && !links.length && !deals) {
+    return (g.steam_appid || g.gog_id) && !info && !compact ? h('div', { class: 'muted small' }, 'Loading store info…') : null;
   }
   return h('div', { class: 'details' },
     (price || tags.length > 0) && h('div', { class: 'tags' }, price, tags),
+    deals,
     links.length > 0 && h('div', { class: 'links small' }, links));
+}
+
+const usd = (n) => `$${n.toFixed(2)}`;
+
+// Prices in other stores (CheapShark, USD). Compact: just the cheapest.
+function dealsView(d, { compact }) {
+  if (!d?.deals?.length) return null;
+  const best = d.deals[0];
+  const line = h('span', {}, 'Cheapest: ', h('strong', {}, usd(best.price)), ` at ${best.store}`,
+    best.discount > 0 ? h('span', { class: 'muted' }, ` (-${best.discount}%)`) : null);
+  if (compact) return h('div', { class: 'deals small muted' }, line);
+  const rows = d.deals.map((x) => h('li', {},
+    h('a', { href: safeUrl(x.url), target: '_blank', rel: 'noopener noreferrer' }, x.store, ' ↗'),
+    h('span', {},
+      x.discount > 0 && h('s', { class: 'muted' }, usd(x.retail)), ' ',
+      h('strong', {}, usd(x.price)),
+      x.discount > 0 && h('span', { class: 'discount' }, `-${x.discount}%`))));
+  if (d.deals.length === 1) return h('div', { class: 'deals small' }, line, ' ', h('a', { href: safeUrl(best.url), target: '_blank', rel: 'noopener noreferrer' }, '↗'));
+  return h('details', { class: 'deals small' },
+    h('summary', {}, line, h('span', { class: 'muted' }, ` · ${d.deals.length} stores`)),
+    h('ul', { class: 'deal-list' }, rows));
 }
 
 // Fields for link, max players, LAN and online. Used when adding and when editing a game.
@@ -347,19 +373,19 @@ function showRoom(roomId, user) {
   const membersBox = h('div', { class: 'panel' });
   const voteBox = h('div');
   const gamesList = h('div');
-  // Add-game form: type a name, optionally pick the matching Steam game, optionally add a link.
+  // Add-game form: type a name, optionally pick the matching Steam or GOG game, optionally add a link.
   const gameInput = h('input', { placeholder: 'Add a game, e.g. Trackmania', maxLength: 60, autocomplete: 'off' });
   const addDetails = detailFields();
   const suggestions = h('div', { class: 'suggest' });
   const picked = h('div');
-  let pickedSteam = null; // { appid, name }
+  let pickedSteam = null; // the picked store game: { source: 'steam'|'gog', appid|gogId, name }
   let searchTimer;
   let searchSeq = 0;
 
   function renderPicked() {
     fill(picked, pickedSteam && h('div', { class: 'chip steam-chip' },
-      h('span', {}, '✓ Steam: '), h('strong', {}, pickedSteam.name),
-      h('button', { type: 'button', class: 'link', 'aria-label': 'Not this Steam game', onclick: () => { pickedSteam = null; renderPicked(); } }, '✕')));
+      h('span', {}, pickedSteam.source === 'gog' ? '✓ GOG: ' : '✓ Steam: '), h('strong', {}, pickedSteam.name),
+      h('button', { type: 'button', class: 'link', 'aria-label': 'Not this game', onclick: () => { pickedSteam = null; renderPicked(); } }, '✕')));
   }
   gameInput.addEventListener('input', () => {
     if (pickedSteam && gameInput.value.trim() !== pickedSteam.name) {
@@ -371,25 +397,27 @@ function showRoom(roomId, user) {
     if (q.length < 2 || pickedSteam) return fill(suggestions);
     searchTimer = setTimeout(async () => {
       const seq = ++searchSeq;
-      const res = await api('GET', `/api/steam/search?q=${encodeURIComponent(q)}`).catch(() => ({ items: [] }));
+      const res = await api('GET', `/api/games/search?q=${encodeURIComponent(q)}`).catch(() => ({ items: [] }));
       if (seq !== searchSeq || pickedSteam) return;
       fill(suggestions, res.items.length > 0 && [
-        h('div', { class: 'muted small' }, 'On Steam? Pick it to show price and player info:'),
+        h('div', { class: 'muted small' }, 'Pick the game to show prices and player info:'),
         res.items.map((it) => h('button', {
           type: 'button',
           class: 'suggest-item',
           onclick: () => {
-            pickedSteam = { appid: it.appid, name: it.name };
+            pickedSteam = it.source === 'gog'
+              ? { source: 'gog', gogId: it.gogId, name: it.name }
+              : { source: 'steam', appid: it.appid, name: it.name };
             gameInput.value = it.name;
             fill(suggestions);
             renderPicked();
           },
         },
           it.image ? h('img', { src: it.image, alt: '', loading: 'lazy' }) : h('span', { class: 'thumb-ph' }),
-          h('span', { class: 'grow' }, it.name),
+          h('span', { class: 'grow' }, it.name, ' ', h('span', { class: 'store-badge' + (it.source === 'gog' ? ' gog' : '') }, it.source === 'gog' ? 'GOG' : 'Steam')),
           h('span', { class: 'muted small' }, it.price || '')),
         ),
-        h('div', { class: 'muted small' }, 'Not on Steam? Just tap Add.'),
+        h('div', { class: 'muted small' }, 'Not listed? Just tap Add.'),
       ]);
     }, 300);
   });
@@ -404,6 +432,7 @@ function showRoom(roomId, user) {
         await api('POST', `/api/rooms/${roomId}/games`, {
           name,
           appid: pickedSteam?.appid ?? null,
+          gogId: pickedSteam?.gogId ?? null,
           ...addDetails.values(),
         });
         gameInput.value = '';
@@ -558,6 +587,7 @@ function showRoom(roomId, user) {
                 });
               },
             }, '✕'),
+            g.deals?.deals?.length > 0 && h('div', { class: 'li-full' }, dealsView(g.deals, { compact: false })),
             editingId === g.id && gameEditor(g))))
       : h('p', { class: 'muted' }, 'No games yet. Add the first one!'));
 
