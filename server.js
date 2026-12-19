@@ -199,6 +199,10 @@ function onlineUserIds(roomId) {
   return [...ids];
 }
 
+// How the results appear on everyone's screen when a vote ends.
+const REVEAL_MODES = ['instant', 'quick', 'cinematic'];
+const revealMode = (m) => (REVEAL_MODES.includes(m) ? m : 'instant');
+
 // Ends the open vote when every member who is online has handed in a ballot.
 async function maybeAutoClose(roomId) {
   const poll = await db.get("SELECT id FROM polls WHERE room_id = ? AND status = 'open'", [roomId]);
@@ -208,9 +212,10 @@ async function maybeAutoClose(roomId) {
   if (online.length === 0) return;
   const voters = new Set((await db.all('SELECT user_id FROM ballots WHERE poll_id = ?', [poll.id])).map((r) => r.user_id));
   if (!online.every((id) => voters.has(id))) return;
+  const room = await db.get('SELECT reveal_mode FROM rooms WHERE id = ?', [roomId]);
   const closed = await db.all(
-    "UPDATE polls SET status = 'closed', closed_at = ?, auto_closed = 1 WHERE id = ? AND status = 'open' RETURNING id",
-    [now(), poll.id],
+    "UPDATE polls SET status = 'closed', closed_at = ?, auto_closed = 1, reveal_mode = ? WHERE id = ? AND status = 'open' RETURNING id",
+    [now(), revealMode(room?.reveal_mode), poll.id],
   );
   if (closed.length) broadcast(roomId);
 }
@@ -419,6 +424,7 @@ async function pollState(poll, userId) {
     createdAt: poll.created_at,
     closedAt: poll.closed_at,
     autoClosed: !!poll.auto_closed,
+    revealMode: revealMode(poll.reveal_mode),
     options,
     voterIds: ballotRows.map((b) => b.user_id),
     myBallot: mine ? JSON.parse(mine.ranking) : null,
@@ -456,7 +462,8 @@ app.get('/api/rooms/:roomId', auth, route(async (req, res) => {
   }
   res.json({
     me: { id: req.user.id, username: req.user.username },
-    room: { id: room.id, name: room.name, code: room.code, ownerId: room.owner_id },
+    room: { id: room.id, name: room.name, code: room.code, ownerId: room.owner_id, revealMode: revealMode(room.reveal_mode) },
+    now: now(), // lets clients start the reveal animation at the same moment
     members,
     banned,
     online: onlineUserIds(room.id),
@@ -697,13 +704,17 @@ app.post('/api/rooms/:roomId/games/:gameId/rating', auth, route(async (req, res)
     if (!Number.isInteger(v) || v < 1 || v > 5) fail(400, `${k} must be a whole number from 1 to 5`);
     return v;
   });
+  // "Is Sören too good at this game?" yes / no / not answered
+  const soren = req.body.soren;
+  if (soren != null && typeof soren !== 'boolean') fail(400, 'soren must be true, false or null');
+  values.push(soren == null ? null : soren ? 1 : 0);
   if (values.every((v) => v === null)) {
     await db.run('DELETE FROM ratings WHERE game_id = ? AND user_id = ?', [game.id, req.user.id]);
   } else {
     await db.run(
-      `INSERT INTO ratings (game_id, user_id, fun, setup, length, skill, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO ratings (game_id, user_id, fun, setup, length, skill, soren, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (game_id, user_id) DO UPDATE SET fun = excluded.fun, setup = excluded.setup,
-         length = excluded.length, skill = excluded.skill, updated_at = excluded.updated_at`,
+         length = excluded.length, skill = excluded.skill, soren = excluded.soren, updated_at = excluded.updated_at`,
       [game.id, req.user.id, ...values, now()],
     );
   }
@@ -716,7 +727,7 @@ app.post('/api/rooms/:roomId/games/:gameId/rating', auth, route(async (req, res)
 async function attachRatings(games, userId) {
   if (!games.length) return;
   const rows = await db.all(
-    `SELECT game_id, user_id, fun, setup, length, skill FROM ratings WHERE game_id IN (${games.map(() => '?').join(',')})`,
+    `SELECT game_id, user_id, fun, setup, length, skill, soren FROM ratings WHERE game_id IN (${games.map(() => '?').join(',')})`,
     games.map((g) => g.id),
   );
   for (const g of games) {
@@ -725,9 +736,16 @@ async function attachRatings(games, userId) {
       const vals = mine.map((r) => r[k]).filter((v) => v != null);
       return vals.length ? Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10 : null;
     };
-    g.ratings = { count: mine.length, ...Object.fromEntries(RATING_KEYS.map((k) => [k, avg(k)])) };
+    // Share of people who answered "yes, Sören is too good at this", in percent.
+    const sorenVotes = mine.map((r) => r.soren).filter((v) => v != null);
+    const soren = sorenVotes.length
+      ? Math.round((sorenVotes.filter((v) => v === 1).length / sorenVotes.length) * 100)
+      : null;
+    g.ratings = { count: mine.length, ...Object.fromEntries(RATING_KEYS.map((k) => [k, avg(k)])), soren, sorenCount: sorenVotes.length };
     const own = mine.find((r) => r.user_id === userId);
-    g.myRating = own ? Object.fromEntries(RATING_KEYS.map((k) => [k, own[k]])) : null;
+    g.myRating = own
+      ? { ...Object.fromEntries(RATING_KEYS.map((k) => [k, own[k]])), soren: own.soren == null ? null : own.soren === 1 }
+      : null;
   }
 }
 
@@ -802,10 +820,25 @@ app.post('/api/rooms/:roomId/polls/current/ballot', auth, route(async (req, res)
 app.post('/api/rooms/:roomId/polls/current/close', auth, route(async (req, res) => {
   const room = await requireMember(req);
   const poll = await openPoll(room.id);
-  if (poll.started_by !== req.user.id && room.owner_id !== req.user.id) {
-    fail(403, 'Only the person who started the vote or the host can end it');
-  }
-  await db.run("UPDATE polls SET status = 'closed', closed_at = ? WHERE id = ?", [now(), poll.id]);
+  if (room.owner_id !== req.user.id) fail(403, 'Only the host can reveal the results');
+  const mode = req.body.mode === undefined ? revealMode(room.reveal_mode) : req.body.mode;
+  if (!REVEAL_MODES.includes(mode)) fail(400, 'Unknown reveal mode');
+  await db.run('UPDATE rooms SET reveal_mode = ? WHERE id = ?', [mode, room.id]);
+  const closed = await db.all(
+    "UPDATE polls SET status = 'closed', closed_at = ?, reveal_mode = ? WHERE id = ? AND status = 'open' RETURNING id",
+    [now(), mode, poll.id],
+  );
+  if (!closed.length) fail(409, 'The vote has already ended');
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+// Sets how results are revealed, also when the vote ends because everyone voted.
+app.post('/api/rooms/:roomId/reveal-mode', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  if (room.owner_id !== req.user.id) fail(403, 'Only the host can change this');
+  if (!REVEAL_MODES.includes(req.body.mode)) fail(400, 'Unknown reveal mode');
+  await db.run('UPDATE rooms SET reveal_mode = ? WHERE id = ?', [req.body.mode, room.id]);
   broadcast(room.id);
   res.json({ ok: true });
 }));

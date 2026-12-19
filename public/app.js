@@ -1,5 +1,7 @@
 // LAN Vote frontend: plain JS, no build step.
 
+import { playReveal } from './reveal.js';
+
 const app = document.getElementById('app');
 
 // ---------- tiny helpers ----------
@@ -168,6 +170,10 @@ function ratingSummary(g, { compact = false } = {}) {
     !compact && r.setup != null && h('span', { title: 'Setup effort' }, `🔧 ${scaleLabel('setup', r.setup)}`),
     r.length != null && h('span', { title: 'Round length' }, `⏱ ${scaleLabel('length', r.length)}`),
     !compact && r.skill != null && h('span', { title: 'Luck or skill' }, `🎲 ${scaleLabel('skill', r.skill)}`),
+    r.soren != null && h('span', {
+      class: 'soren',
+      title: `${r.soren}% of ${r.sorenCount} ${r.sorenCount === 1 ? 'person says' : 'people say'} Sören is too good at this`,
+    }, compact ? `😤 Sören ${r.soren}%` : `😤 Sören too good: ${r.soren}%`),
   ].filter(Boolean);
   if (!parts.length) return null;
   return h('div', { class: 'rating-summary small' }, parts,
@@ -399,6 +405,7 @@ function showRoom(roomId, user) {
   let editor = null; // { id, fields } kept across live re-renders so typing is not lost
   let rater = null; // { id, values } the rating being edited, kept across live re-renders
   let closed = false;
+  let show = null; // the result show that is playing: { pollId, close }
 
   const title = h('h1', {}, '…');
   const codeBox = h('div');
@@ -519,6 +526,7 @@ function showRoom(roomId, user) {
   stopRoom = () => {
     closed = true;
     es.close();
+    show?.close();
     document.removeEventListener('visibilitychange', onVisible);
   };
 
@@ -532,6 +540,7 @@ function showRoom(roomId, user) {
       return;
     }
     if (closed) return;
+    maybePlayShow();
     const poll = state.poll;
     if (poll && poll.status === 'open' && (draftPollId !== poll.id || !draftDirty)) {
       draft = [...(poll.myBallot || [])];
@@ -541,10 +550,34 @@ function showRoom(roomId, user) {
     render();
   }
 
+  // When a vote ends with a show, every phone in the room plays it, starting
+  // together shortly after the vote ended. Each phone plays it only once.
+  function maybePlayShow() {
+    const poll = state.poll;
+    if (!poll || poll.status !== 'closed' || poll.revealMode === 'instant' || !poll.result) return;
+    const key = `shown-${poll.id}`;
+    if (show?.pollId === poll.id || localStorage.getItem(key)) return;
+    const skew = state.now - Date.now(); // server clock minus this phone's clock
+    const endedAt = poll.closedAt - skew;
+    if (Date.now() - endedAt > 60_000) return; // too late, just show the results
+    localStorage.setItem(key, '1');
+    playShow(poll, poll.revealMode, endedAt + 1500);
+  }
+
+  function playShow(poll, mode, startAt) {
+    show?.close();
+    const s = playReveal({
+      poll, games: state.games, mode, startAt,
+      onClose: () => { if (show === s) show = null; },
+    });
+    s.pollId = poll.id;
+    show = s;
+  }
+
   const nameOf = (id) => state.members.find((m) => m.id === id)?.username || 'Someone';
 
   function gameRater(g) {
-    if (!rater || rater.id !== g.id) rater = { id: g.id, values: { fun: null, setup: null, length: null, skill: null, ...(g.myRating || {}) } };
+    if (!rater || rater.id !== g.id) rater = { id: g.id, values: { fun: null, setup: null, length: null, skill: null, soren: null, ...(g.myRating || {}) } };
     const { values } = rater;
     const rows = SCALES.map((sc) => h('div', { class: 'scale' },
       h('div', { class: 'small' }, h('strong', {}, sc.label), sc.hint ? h('span', { class: 'muted' }, ` (${sc.hint})`) : null),
@@ -558,6 +591,19 @@ function showRoom(roomId, user) {
           render();
         },
       }, sc.key === 'fun' ? '★'.repeat(i + 1) : label)))));
+    // Yes / no, tap again to clear. Shown as a percentage on the game.
+    rows.push(h('div', { class: 'scale' },
+      h('div', { class: 'small' }, h('strong', {}, '😤 Is Sören too good at this game?')),
+      h('div', { class: 'seg seg-2' }, [[true, 'Yes, way too good'], [false, 'No, we have a chance']].map(([v, label]) => h('button', {
+        type: 'button',
+        class: values.soren === v ? 'on' : '',
+        'aria-pressed': String(values.soren === v),
+        'aria-label': `Sören too good: ${v ? 'yes' : 'no'}`,
+        onclick: () => {
+          values.soren = values.soren === v ? null : v;
+          render();
+        },
+      }, label)))));
     const close = () => { rater = null; render(); };
     return h('div', { class: 'editor li-full stack' },
       h('div', { class: 'muted small' }, 'Your rating. Skip anything you do not know; tap again to clear.'),
@@ -740,6 +786,10 @@ function showRoom(roomId, user) {
           poll?.autoClosed && h('p', { class: 'muted small', style: 'margin:0' }, '✓ Everyone online voted, so the vote ended by itself.'),
           poll ? resultsView(poll, true) : h('p', { class: 'muted' },
             'Start a vote when it is time to pick the next game. Everyone ranks the games they want to play and the winner is found by instant runoff.'),
+          poll?.result?.ballots > 0 && h('button', {
+            class: 'ghost',
+            onclick: () => playShow(poll, 'cinematic', Date.now()),
+          }, '🎬 Watch the show again'),
           startBtn),
       );
       return;
@@ -819,18 +869,13 @@ function showRoom(roomId, user) {
       h('div', { class: 'panel stack' },
         h('h2', { style: 'margin:0' }, 'Results'),
         h('p', { class: 'muted', style: 'margin:0' },
-          `🔒 Hidden until everyone online has voted${canManage ? ', or until you reveal them' : ' or the vote is ended'}.`),
+          `🔒 Hidden until everyone online has voted${isHost ? ', or until you reveal them' : ', or until the host reveals them'}.`),
+        !isHost && state.room.revealMode !== 'instant' && h('p', { class: 'muted small', style: 'margin:0' },
+          state.room.revealMode === 'cinematic'
+            ? '🎬 The results will be revealed as a show. Turn your sound on!'
+            : '⚡ The results will be revealed with a drum roll.'),
+        isHost && revealControls(),
         canManage && h('div', { class: 'row', style: 'flex-wrap:wrap' },
-          h('button', {
-            class: 'big',
-            onclick: () => {
-              if (!confirm('End the vote now and show the results to everyone?')) return;
-              attempt(async () => {
-                await api('POST', `/api/rooms/${roomId}/polls/current/close`, {});
-                refresh();
-              });
-            },
-          }, '📊 Reveal results'),
           h('button', {
             class: 'ghost',
             style: 'flex:1',
@@ -855,6 +900,42 @@ function showRoom(roomId, user) {
             },
           }, 'Cancel'))),
     );
+  }
+
+  // Pick how the results appear: as a show on everyone's phone, a short
+  // drum roll, or straight away. The choice also applies when the vote ends
+  // because everyone has voted.
+  function revealControls() {
+    const modes = {
+      cinematic: { label: '🎬 Cinematic', button: '🎬 Reveal as a show' },
+      quick: { label: '⚡ Quick', button: '⚡ Reveal with a drum roll' },
+      instant: { label: '📊 Instant', button: '📊 Reveal results' },
+    };
+    const mode = modes[state.room.revealMode] ? state.room.revealMode : 'instant';
+    const select = h('select', {
+      'aria-label': 'Reveal style',
+      onchange: () => attempt(async () => {
+        state.room.revealMode = select.value;
+        renderVote(state.room.ownerId === state.me.id);
+        await api('POST', `/api/rooms/${roomId}/reveal-mode`, { mode: select.value });
+      }),
+    }, Object.entries(modes).map(([value, m]) => h('option', { value, selected: value === mode }, m.label)));
+    return h('div', { class: 'stack', style: 'gap:6px' },
+      h('div', { class: 'reveal-pick' },
+        select,
+        h('button', {
+          class: 'big',
+          onclick: () => {
+            if (!confirm('End the vote now and show the results to everyone?')) return;
+            attempt(async () => {
+              await api('POST', `/api/rooms/${roomId}/polls/current/close`, { mode: select.value });
+              refresh();
+            });
+          },
+        }, modes[mode].button)),
+      h('p', { class: 'muted small', style: 'margin:0' },
+        mode === 'instant' ? 'Pick 🎬 Cinematic to reveal the results as a show on everyone\'s phone.'
+          : 'Plays on everyone\'s phone at the same time, also when the vote ends because everyone voted.'));
   }
 
   function resultsView(poll, final) {

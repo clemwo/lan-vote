@@ -9,9 +9,14 @@ Pick what your LAN party plays next.
 - Games that are not on Steam (for example free or open-source games) can be added too, with an optional **link** (website or download page).
 - Steam games show roughly how much **disk space** they need (from Steam's system requirements).
 - Anyone who added a game, and the host, can set the **max player count**, **disk space** and **LAN / online** by hand. Manual values win over Steam's data.
-- Everyone can **rate** each game on four 1–5 scales: **fun**, **setup effort** (how hard it is to get it running or host a server), **round length** and **luck or skill**. The averages appear on the game and on the ballot. Tap a choice again to clear it.
+- Everyone can **rate** each game on four 1–5 scales: **fun**, **setup effort** (how hard it is to get it running or host a server), **round length** and **luck or skill**. There is also a yes / no question, **"Is Sören too good at this game?"**, shown as the percentage of people who said yes. The averages appear on the game and on the ballot. Tap a choice again to clear it.
 - Start a **live vote**. Everyone ranks as many games as they like. The vote shows who it is still waiting for. Results stay **hidden** while the vote runs, also from the API, so nobody follows the crowd.
-- The vote **ends by itself** once everyone who is online has voted. Someone whose connection drops (for example, their phone screen turns off) still counts as online for 45 seconds, so the vote does not end before they could vote. The person who started the vote, or the host, can also **reveal the results** early, cancel the vote, or **restart** it: all ballots are discarded and a new vote starts with the current game list.
+- The vote **ends by itself** once everyone who is online has voted. Someone whose connection drops (for example, their phone screen turns off) still counts as online for 45 seconds, so the vote does not end before they could vote. Only the host can **reveal the results** early. The person who started the vote, or the host, can cancel the vote or **restart** it: all ballots are discarded and a new vote starts with the current game list.
+- The host picks how the results appear, on everyone's phone at the same time, also when the vote ends by itself:
+  - **🎬 Cinematic:** a show of about 30 seconds. Spotlights, the bars fill one by one, each runoff round knocks a game out, then a podium with third and second place, a drum roll, and the winner with a fanfare and confetti. Sound is made in the browser and can be muted; anyone can skip.
+  - **⚡ Quick:** a short drum roll, the podium and confetti.
+  - **📊 Instant:** the results appear straight away (the default).
+  Each phone plays the show once; "Watch the show again" replays it.
 - The winner is decided by **ranked choice (instant runoff)**. If no game has more than half of the first choices, the game with the fewest is eliminated and those ballots move to their next choice, until one game has a majority. You can expand the results to see every round.
 
 ## Deploy on Render (free)

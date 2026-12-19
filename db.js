@@ -100,6 +100,9 @@ const MIGRATIONS = [
   'ALTER TABLE polls ADD COLUMN auto_closed INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE games ADD COLUMN gog_id INTEGER',
   'ALTER TABLE games ADD COLUMN size_gb REAL', // disk space entered by hand
+  'ALTER TABLE polls ADD COLUMN reveal_mode TEXT', // how the results were revealed: instant, quick or cinematic
+  'ALTER TABLE ratings ADD COLUMN soren INTEGER', // is Sören too good at this game? 1 yes, 0 no
+  'ALTER TABLE rooms ADD COLUMN reveal_mode TEXT', // the host's last choice, also used when the vote ends by itself
 ];
 
 export async function openDb() {
