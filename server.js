@@ -113,11 +113,12 @@ function cleanName(value, max, what) {
   return v;
 }
 
-// Every state-changing request must be JSON. Browsers cannot send JSON
-// cross-site without a CORS preflight, which together with SameSite=Lax
-// cookies keeps other sites from acting as a logged-in user.
+// POST and PATCH requests must be JSON. Browsers cannot send JSON cross-site
+// without a CORS preflight, which together with SameSite=Lax cookies keeps
+// other sites from acting as a logged-in user. DELETE carries no body and
+// always needs a preflight cross-site, so it is safe without this check.
 app.use('/api', (req, res, next) => {
-  if (req.method !== 'GET' && !req.is('application/json')) {
+  if ((req.method === 'POST' || req.method === 'PATCH' || req.method === 'PUT') && !req.is('application/json')) {
     return res.status(415).json({ error: 'Expected application/json' });
   }
   next();
