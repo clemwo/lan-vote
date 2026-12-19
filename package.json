@@ -1,0 +1,18 @@
+{
+  "name": "lan-vote",
+  "version": "1.0.0",
+  "description": "LAN party game voting with ranked choice (instant runoff)",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "pg": "^8.13.1"
+  }
+}

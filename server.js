@@ -1,0 +1,424 @@
+import express from 'express';
+import crypto from 'node:crypto';
+import { promisify } from 'node:util';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openDb } from './db.js';
+import { instantRunoff } from './irv.js';
+
+const scrypt = promisify(crypto.scrypt);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT) || 3000;
+const SESSION_DAYS = 30;
+
+const db = await openDb();
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '32kb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+// ---------- helpers ----------
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const fail = (status, message) => {
+  throw new HttpError(status, message);
+};
+const route = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const now = () => Date.now();
+
+async function hashPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  const key = await scrypt(pw, salt, 64);
+  return `${salt.toString('hex')}:${key.toString('hex')}`;
+}
+async function checkPassword(pw, stored) {
+  const [saltHex, keyHex] = stored.split(':');
+  const key = await scrypt(pw, Buffer.from(saltHex, 'hex'), 64);
+  return crypto.timingSafeEqual(key, Buffer.from(keyHex, 'hex'));
+}
+
+function parseCookies(header = '') {
+  const out = {};
+  for (const part of header.split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+function setSessionCookie(req, res, token, maxAgeSec) {
+  const parts = [`sid=${token}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSec}`];
+  if (req.secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+async function startSession(req, res, userId) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  await db.run('INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)', [token, userId, now()]);
+  setSessionCookie(req, res, token, SESSION_DAYS * 86400);
+}
+
+// Very small brute-force guard for logins: per IP and per username.
+const attempts = new Map();
+function tooManyAttempts(key) {
+  const a = attempts.get(key);
+  if (!a || a.reset < now()) return false;
+  return a.count >= 10;
+}
+function noteFailure(key) {
+  const a = attempts.get(key);
+  if (!a || a.reset < now()) attempts.set(key, { count: 1, reset: now() + 10 * 60_000 });
+  else a.count++;
+}
+
+function cleanName(value, max, what) {
+  if (typeof value !== 'string') fail(400, `${what} is required`);
+  const v = value.replace(/\s+/g, ' ').trim();
+  if (!v) fail(400, `${what} is required`);
+  if (v.length > max) fail(400, `${what} must be at most ${max} characters`);
+  return v;
+}
+
+// Every state-changing request must be JSON. Browsers cannot send JSON
+// cross-site without a CORS preflight, which together with SameSite=Lax
+// cookies keeps other sites from acting as a logged-in user.
+app.use('/api', (req, res, next) => {
+  if (req.method !== 'GET' && !req.is('application/json')) {
+    return res.status(415).json({ error: 'Expected application/json' });
+  }
+  next();
+});
+
+async function currentUser(req) {
+  const token = parseCookies(req.headers.cookie).sid;
+  if (!token) return null;
+  const row = await db.get(
+    `SELECT u.id, u.username, s.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`,
+    [token],
+  );
+  if (!row) return null;
+  if (row.created_at < now() - SESSION_DAYS * 86400_000) {
+    await db.run('DELETE FROM sessions WHERE token = ?', [token]);
+    return null;
+  }
+  return { id: row.id, username: row.username, token };
+}
+const auth = route(async (req, res, next) => {
+  req.user = await currentUser(req);
+  if (!req.user) fail(401, 'Not logged in');
+  next();
+});
+async function requireMember(req) {
+  const roomId = Number(req.params.roomId);
+  if (!Number.isInteger(roomId)) fail(404, 'Room not found');
+  const room = await db.get(
+    `SELECT r.* FROM rooms r JOIN memberships m ON m.room_id = r.id WHERE r.id = ? AND m.user_id = ?`,
+    [roomId, req.user.id],
+  );
+  if (!room) fail(404, 'Room not found');
+  return room;
+}
+
+// ---------- live updates (Server-Sent Events) ----------
+
+const listeners = new Map(); // roomId -> Set<{res, userId}>
+
+function broadcast(roomId) {
+  const set = listeners.get(roomId);
+  if (!set) return;
+  for (const l of set) l.res.write(`event: changed\ndata: {}\n\n`);
+}
+function onlineUserIds(roomId) {
+  return [...new Set([...(listeners.get(roomId) || [])].map((l) => l.userId))];
+}
+
+setInterval(() => {
+  for (const set of listeners.values()) for (const l of set) l.res.write(`: ping\n\n`);
+}, 25_000).unref();
+
+// ---------- auth routes ----------
+
+app.post('/api/register', route(async (req, res) => {
+  const username = cleanName(req.body.username, 24, 'Username');
+  if (!/^[\p{L}\p{N}_.\- ]+$/u.test(username)) fail(400, 'Username may use letters, numbers, spaces, _ . -');
+  const password = req.body.password;
+  if (typeof password !== 'string' || password.length < 6) fail(400, 'Password must be at least 6 characters');
+  if (password.length > 200) fail(400, 'Password is too long');
+  const exists = await db.get('SELECT id FROM users WHERE username_lower = ?', [username.toLowerCase()]);
+  if (exists) fail(409, 'That username is taken');
+  const passHash = await hashPassword(password);
+  let user;
+  try {
+    user = await db.get(
+      'INSERT INTO users (username, username_lower, pass_hash, created_at) VALUES (?, ?, ?, ?) RETURNING id, username',
+      [username, username.toLowerCase(), passHash, now()],
+    );
+  } catch {
+    fail(409, 'That username is taken');
+  }
+  await startSession(req, res, user.id);
+  res.json({ user });
+}));
+
+app.post('/api/login', route(async (req, res) => {
+  const username = typeof req.body.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+  const password = typeof req.body.password === 'string' ? req.body.password : '';
+  const keys = [`ip:${req.ip}`, `u:${username}`];
+  if (keys.some(tooManyAttempts)) fail(429, 'Too many attempts, try again in a few minutes');
+  const row = await db.get('SELECT id, username, pass_hash FROM users WHERE username_lower = ?', [username]);
+  if (!row || !(await checkPassword(password, row.pass_hash))) {
+    keys.forEach(noteFailure);
+    fail(401, 'Wrong username or password');
+  }
+  await startSession(req, res, row.id);
+  res.json({ user: { id: row.id, username: row.username } });
+}));
+
+app.post('/api/logout', route(async (req, res) => {
+  const token = parseCookies(req.headers.cookie).sid;
+  if (token) await db.run('DELETE FROM sessions WHERE token = ?', [token]);
+  setSessionCookie(req, res, '', 0);
+  res.json({ ok: true });
+}));
+
+app.get('/api/me', route(async (req, res) => {
+  const user = await currentUser(req);
+  if (!user) return res.json({ user: null });
+  const rooms = await db.all(
+    `SELECT r.id, r.name, r.code, r.owner_id,
+            (SELECT COUNT(*) FROM memberships m2 WHERE m2.room_id = r.id) AS members
+     FROM rooms r JOIN memberships m ON m.room_id = r.id
+     WHERE m.user_id = ? ORDER BY m.joined_at DESC`,
+    [user.id],
+  );
+  res.json({ user: { id: user.id, username: user.username }, rooms: rooms.map((r) => ({ ...r, members: Number(r.members) })) });
+}));
+
+// ---------- rooms ----------
+
+function newCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let s = '';
+  for (let i = 0; i < 6; i++) s += alphabet[crypto.randomInt(alphabet.length)];
+  return s;
+}
+
+app.post('/api/rooms', auth, route(async (req, res) => {
+  const name = cleanName(req.body.name, 40, 'Party name');
+  const room = await db.tx(async (t) => {
+    for (let i = 0; i < 10; i++) {
+      const code = newCode();
+      if (await t.get('SELECT id FROM rooms WHERE code = ?', [code])) continue;
+      const r = await t.get(
+        'INSERT INTO rooms (name, code, owner_id, created_at) VALUES (?, ?, ?, ?) RETURNING id, name, code',
+        [name, code, req.user.id, now()],
+      );
+      await t.run('INSERT INTO memberships (room_id, user_id, joined_at) VALUES (?, ?, ?)', [r.id, req.user.id, now()]);
+      return r;
+    }
+    fail(500, 'Could not create a party code, try again');
+  });
+  res.json({ room });
+}));
+
+app.post('/api/rooms/join', auth, route(async (req, res) => {
+  const code = typeof req.body.code === 'string' ? req.body.code.trim().toUpperCase() : '';
+  const room = await db.get('SELECT id, name, code FROM rooms WHERE code = ?', [code]);
+  if (!room) fail(404, 'No party with that code');
+  const member = await db.get('SELECT 1 AS x FROM memberships WHERE room_id = ? AND user_id = ?', [room.id, req.user.id]);
+  if (!member) {
+    await db.run('INSERT INTO memberships (room_id, user_id, joined_at) VALUES (?, ?, ?)', [room.id, req.user.id, now()]);
+    broadcast(room.id);
+  }
+  res.json({ room });
+}));
+
+app.post('/api/rooms/:roomId/leave', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  if (room.owner_id === req.user.id) fail(400, 'The host cannot leave their own party');
+  await db.run('DELETE FROM memberships WHERE room_id = ? AND user_id = ?', [room.id, req.user.id]);
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+async function pollState(poll, userId) {
+  const options = await db.all('SELECT game_id AS id, name FROM poll_options WHERE poll_id = ? ORDER BY name', [poll.id]);
+  const ballotRows = await db.all('SELECT user_id, ranking FROM ballots WHERE poll_id = ?', [poll.id]);
+  const ballots = ballotRows.map((b) => JSON.parse(b.ranking));
+  const result = instantRunoff(options.map((o) => o.id), ballots);
+  const mine = ballotRows.find((b) => b.user_id === userId);
+  return {
+    id: poll.id,
+    status: poll.status,
+    startedBy: poll.started_by,
+    createdAt: poll.created_at,
+    closedAt: poll.closed_at,
+    options,
+    voterIds: ballotRows.map((b) => b.user_id),
+    myBallot: mine ? JSON.parse(mine.ranking) : null,
+    result,
+  };
+}
+
+app.get('/api/rooms/:roomId', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  const members = await db.all(
+    `SELECT u.id, u.username FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.room_id = ? ORDER BY m.joined_at`,
+    [room.id],
+  );
+  const games = await db.all(
+    `SELECT g.id, g.name, g.added_by, u.username AS added_by_name
+     FROM games g JOIN users u ON u.id = g.added_by WHERE g.room_id = ? ORDER BY g.name_lower`,
+    [room.id],
+  );
+  const poll = await db.get('SELECT * FROM polls WHERE room_id = ? ORDER BY id DESC LIMIT 1', [room.id]);
+  res.json({
+    me: { id: req.user.id, username: req.user.username },
+    room: { id: room.id, name: room.name, code: room.code, ownerId: room.owner_id },
+    members,
+    online: onlineUserIds(room.id),
+    games,
+    poll: poll ? await pollState(poll, req.user.id) : null,
+  });
+}));
+
+app.get('/api/rooms/:roomId/events', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write(`event: changed\ndata: {}\n\n`);
+  const entry = { res, userId: req.user.id };
+  if (!listeners.has(room.id)) listeners.set(room.id, new Set());
+  const set = listeners.get(room.id);
+  const wasOnline = onlineUserIds(room.id).includes(req.user.id);
+  set.add(entry);
+  if (!wasOnline) broadcast(room.id);
+  req.on('close', () => {
+    set.delete(entry);
+    if (!onlineUserIds(room.id).includes(req.user.id)) broadcast(room.id);
+  });
+}));
+
+// ---------- games ----------
+
+app.post('/api/rooms/:roomId/games', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  const name = cleanName(req.body.name, 60, 'Game name');
+  const count = await db.get('SELECT COUNT(*) AS n FROM games WHERE room_id = ?', [room.id]);
+  if (Number(count.n) >= 200) fail(400, 'This party already has 200 games');
+  const dup = await db.get('SELECT id FROM games WHERE room_id = ? AND name_lower = ?', [room.id, name.toLowerCase()]);
+  if (dup) fail(409, `${name} is already on the list`);
+  try {
+    await db.run(
+      'INSERT INTO games (room_id, name, name_lower, added_by, created_at) VALUES (?, ?, ?, ?, ?)',
+      [room.id, name, name.toLowerCase(), req.user.id, now()],
+    );
+  } catch {
+    fail(409, `${name} is already on the list`);
+  }
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+app.delete('/api/rooms/:roomId/games/:gameId', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  const game = await db.get('SELECT * FROM games WHERE id = ? AND room_id = ?', [Number(req.params.gameId), room.id]);
+  if (!game) fail(404, 'Game not found');
+  if (game.added_by !== req.user.id && room.owner_id !== req.user.id) {
+    fail(403, 'Only the person who added it or the host can remove it');
+  }
+  await db.run('DELETE FROM games WHERE id = ?', [game.id]);
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+// ---------- voting ----------
+
+app.post('/api/rooms/:roomId/polls', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  await db.tx(async (t) => {
+    const open = await t.get("SELECT id FROM polls WHERE room_id = ? AND status = 'open'", [room.id]);
+    if (open) fail(409, 'A vote is already running');
+    const games = await t.all('SELECT id, name FROM games WHERE room_id = ?', [room.id]);
+    if (games.length < 2) fail(400, 'Add at least two games before starting a vote');
+    const poll = await t.get(
+      "INSERT INTO polls (room_id, started_by, status, created_at) VALUES (?, ?, 'open', ?) RETURNING id",
+      [room.id, req.user.id, now()],
+    );
+    for (const g of games) {
+      await t.run('INSERT INTO poll_options (poll_id, game_id, name) VALUES (?, ?, ?)', [poll.id, g.id, g.name]);
+    }
+  });
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+async function openPoll(roomId) {
+  const poll = await db.get("SELECT * FROM polls WHERE room_id = ? AND status = 'open'", [roomId]);
+  if (!poll) fail(409, 'No vote is running');
+  return poll;
+}
+
+app.post('/api/rooms/:roomId/polls/current/ballot', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  const poll = await openPoll(room.id);
+  const ranking = req.body.ranking;
+  if (!Array.isArray(ranking)) fail(400, 'ranking must be a list');
+  const options = new Set((await db.all('SELECT game_id FROM poll_options WHERE poll_id = ?', [poll.id])).map((o) => o.game_id));
+  const clean = [...new Set(ranking.map(Number))].filter((id) => options.has(id));
+  if (clean.length !== ranking.length) fail(400, 'Ballot contains unknown or repeated games');
+  if (clean.length === 0) {
+    await db.run('DELETE FROM ballots WHERE poll_id = ? AND user_id = ?', [poll.id, req.user.id]);
+  } else {
+    await db.run(
+      `INSERT INTO ballots (poll_id, user_id, ranking, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT (poll_id, user_id) DO UPDATE SET ranking = excluded.ranking, updated_at = excluded.updated_at`,
+      [poll.id, req.user.id, JSON.stringify(clean), now()],
+    );
+  }
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+app.post('/api/rooms/:roomId/polls/current/close', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  const poll = await openPoll(room.id);
+  if (poll.started_by !== req.user.id && room.owner_id !== req.user.id) {
+    fail(403, 'Only the person who started the vote or the host can end it');
+  }
+  await db.run("UPDATE polls SET status = 'closed', closed_at = ? WHERE id = ?", [now(), poll.id]);
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+app.post('/api/rooms/:roomId/polls/current/cancel', auth, route(async (req, res) => {
+  const room = await requireMember(req);
+  const poll = await openPoll(room.id);
+  if (poll.started_by !== req.user.id && room.owner_id !== req.user.id) {
+    fail(403, 'Only the person who started the vote or the host can cancel it');
+  }
+  await db.run('DELETE FROM polls WHERE id = ?', [poll.id]);
+  broadcast(room.id);
+  res.json({ ok: true });
+}));
+
+// ---------- errors & start ----------
+
+app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
+app.use((err, req, res, next) => {
+  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON' });
+  console.error(err);
+  res.status(500).json({ error: 'Something went wrong' });
+});
+
+app.listen(PORT, () => {
+  console.log(`LAN Vote running on http://localhost:${PORT} (database: ${db.kind})`);
+});

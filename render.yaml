@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: lan-vote
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: lan-vote-db
+          property: connectionString
+
+databases:
+  - name: lan-vote-db
+    plan: free
